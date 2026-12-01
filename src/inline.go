@@ -72,24 +72,29 @@ func inlineLink(text string) *url.URL {
 		}
 	}
 
-	photo := 0
+	photo, depth := 0, -1
 	if link.Host == "pixiv.net" || link.Host == "www.pixiv.net" {
 		photo, _ = strconv.Atoi(link.Query().Get("photo"))
+	} else {
+		depth = xPostDepth(link)
 	}
 	link.RawQuery = ""
 	if photo > 0 {
 		link.RawQuery = url.Values{"photo": {strconv.Itoa(photo)}}.Encode()
+	}
+	if depth >= 0 {
+		link.RawQuery = url.Values{"depth": {strconv.Itoa(depth)}}.Encode()
 	}
 	link.Fragment = ""
 	return link
 }
 
 func inlineQueryLink(query string) *url.URL {
-	link, _ := inlineQuerySelection(query)
+	link, _ := inlineQuerySelection(inlineQueryParts(query))
 	return link
 }
 
-func inlineQuerySelection(query string) (*url.URL, bool) {
+func inlineQueryParts(query string) (*url.URL, int) {
 	words := strings.Fields(query)
 	for i, word := range words {
 		link := inlineLink(word)
@@ -100,24 +105,30 @@ func inlineQuerySelection(query string) (*url.URL, bool) {
 			link.RawQuery = ""
 		}
 		if i+1 < len(words) && strings.Trim(words[i+1], "0123456789") == "" {
-			if n, err := strconv.Atoi(words[i+1]); err == nil && n > 0 {
-				if xLinkHosts[strings.ToLower(link.Host)] {
-					link = xPostLink(link)
-					link.Path += "/media/" + strconv.Itoa(n)
-				} else {
-					link.RawQuery = url.Values{"photo": {strconv.Itoa(n)}}.Encode()
-				}
-				return link, true
+			if n, err := strconv.Atoi(words[i+1]); err == nil {
+				return link, n
 			}
 		}
-		return link, false
+		return link, -1
 	}
-	return nil, false
+	return nil, -1
 }
 
-func preferredInlineLink(ctx context.Context, db *sql.DB, user int64, query string) (*url.URL, error) {
-	link, explicit := inlineQuerySelection(query)
-	if link == nil || explicit {
+func inlineQuerySelection(link *url.URL, n int) (*url.URL, bool) {
+	if link == nil || n <= 0 {
+		return link, false
+	}
+	if xLinkHosts[strings.ToLower(link.Host)] {
+		link = xPostLink(link)
+		link.Path += "/media/" + strconv.Itoa(n)
+	} else {
+		link.RawQuery = url.Values{"photo": {strconv.Itoa(n)}}.Encode()
+	}
+	return link, true
+}
+
+func preferredInlineLink(ctx context.Context, db *sql.DB, user int64, link *url.URL, explicit bool) (*url.URL, error) {
+	if link == nil || explicit || xLinkHosts[strings.ToLower(link.Host)] && xPostDepth(link) >= 0 {
 		return link, nil
 	}
 	_, span := startInlineSpan(ctx, "sqlite.photo_preference")
@@ -381,19 +392,32 @@ type artworkQueryAnswer struct {
 }
 
 func inlineArtworkResults(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, explicit bool) artworkQueryAnswer {
+	return inlineArtworkResultsWithin(ctx, db, user, link, previews, explicit, inlinePreviewBudget)
+}
+
+func inlineArtworkResultsWithin(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, explicit bool, budget time.Duration) artworkQueryAnswer {
 	ctx, span := startInlineSpan(ctx, "inline.preview_wait")
 	defer span.End()
 	results := make(chan artworkQueryAnswer, 1)
 	go func() { results <- previewArtworkResults(ctx, db, user, link, previews, explicit) }()
-	timer := time.NewTimer(inlinePreviewBudget)
+	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
 	case ready := <-results:
 		return ready
 	case <-timer.C:
 		span.AddEvent("preview_budget_exceeded")
+		if xPostDepth(link) >= 0 {
+			return inlinePostViewsFallback(ctx, db, user, link, previews)
+		}
 		return inlineArtworkFallback(ctx, db, link, previews)
 	}
+}
+
+func inlinePostViewsFallback(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails) artworkQueryAnswer {
+	results := inlinePostImagePlaceholders(ctx, db, user, link, previews)
+	results = append(results, inlinePostTextResult(ctx, link, previews, true))
+	return artworkQueryAnswer{results: results, outcome: "fallback"}
 }
 
 func inlineArtworkFallback(ctx context.Context, db *sql.DB, link *url.URL, previews *thumbnails) artworkQueryAnswer {
@@ -418,6 +442,12 @@ func previewArtworkResults(ctx context.Context, db *sql.DB, user int64, link *ur
 		return artworkQueryAnswer{results: inlinePreferenceFailure(), outcome: "preference_error"}
 	}
 	span.SetAttributes(attribute.Bool("inline.instant", instant), attribute.Bool("inline.explicit_media", explicit))
+	if xLinkHosts[strings.ToLower(link.Host)] && xPostDepth(link) >= 0 {
+		text := make(chan map[string]any, 1)
+		go func() { text <- inlinePostTextResult(ctx, link, previews, instant) }()
+		results := inlinePostImageResults(ctx, db, user, link, previews, instant)
+		return artworkQueryAnswer{results: append(results, <-text), outcome: "ok"}
+	}
 	if !instant {
 		if err := inlinePreviewSource(ctx, db, link, previews); err != nil {
 			if errors.Is(err, errXPostNotFound) {
@@ -502,6 +532,30 @@ func inlinePreviewSource(ctx context.Context, db *sql.DB, link *url.URL, preview
 	}
 }
 
+func inlinePostDepthLink(ctx context.Context, link *url.URL, number int, previews *thumbnails) *url.URL {
+	if number < 0 {
+		return nil
+	}
+	if _, media := xMediaSelection(link); media > 0 {
+		return nil
+	}
+	if number == 0 {
+		return withPostDepth(link, 0)
+	}
+
+	work := previews.start(ctx, xPostLink(link))
+	timer := time.NewTimer(inlinePreviewBudget)
+	defer timer.Stop()
+	select {
+	case <-work.sourceDone:
+		if work.hasContext {
+			return withPostDepth(link, number)
+		}
+	case <-timer.C:
+	}
+	return nil
+}
+
 type inlineQueryReport struct {
 	route, cache, outcome string
 }
@@ -526,19 +580,23 @@ func inlineQueryResults(ctx context.Context, db *sql.DB, query *tgbotapi.InlineQ
 		report.route = "history"
 		return inlineHistoryView(ctx, db, query, source, invert, previews)
 	}
-	if link := inlineQueryLink(query.Query); link != nil {
+	if original, number := inlineQueryParts(query.Query); original != nil {
+		deadline := time.Now().Add(inlinePreviewBudget)
+		link, explicit := inlineQuerySelection(original, number)
 		report.route = "pixiv"
-		if xLinkHosts[strings.ToLower(link.Host)] {
+		if xLinkHosts[strings.ToLower(original.Host)] {
 			report.route = "x"
+			if depthLink := inlinePostDepthLink(ctx, original, number, previews); depthLink != nil {
+				link, explicit = depthLink, false
+			}
 		}
-		link, err := preferredInlineLink(ctx, db, query.From.ID, query.Query)
+		link, err := preferredInlineLink(ctx, db, query.From.ID, link, explicit)
 		if err != nil {
 			log.Printf("loading photo preference: %v", err)
 			report.outcome = "preference_error"
 			return inlinePreferenceFailure(), ""
 		}
-		_, explicit := inlineQuerySelection(query.Query)
-		answer := inlineArtworkResults(ctx, db, query.From.ID, link, previews, explicit)
+		answer := inlineArtworkResultsWithin(ctx, db, query.From.ID, link, previews, explicit, time.Until(deadline))
 		if answer.cache != "" {
 			report.cache = answer.cache
 		}
@@ -548,7 +606,7 @@ func inlineQueryResults(ctx context.Context, db *sql.DB, query *tgbotapi.InlineQ
 	report.route = "guide"
 	guide := "Search guide\n\n" +
 		"• Paste an X or Pixiv post link to choose a view.\n" +
-		"• Add a number after the link to select a media item or page.\n" +
+		"• Add a number after the link to select a media item or page, or reply/quote depth for X posts with context.\n" +
 		"• Leave the query empty for history; use x or p to filter, and . to switch history view.\n" +
 		"• Use theme light or theme dark to choose a post image theme.\n" +
 		"• Use language target or language ignore to search languages.\n" +
@@ -633,11 +691,7 @@ func handleChosenInlineResult(received time.Time, bot *tgbotapi.BotAPI, app *pix
 		handleTimezoneSelection(telegramWithContext(bot, ctx), db, chosen)
 		return
 	}
-	link := inlineQueryLink(chosen.Query)
-	theme := ""
-	if link != nil && link.Host != "pixiv.net" && link.Host != "www.pixiv.net" {
-		theme = postImageTheme(chosen.ResultID, link)
-	}
+	link, theme := chosenPostLink(chosen)
 	cachedID, cachedPreview := strings.CutSuffix(chosen.ResultID, ":preview")
 	if !cachedPreview && theme == "" && chosen.ResultID != inlinePostTextID && chosen.ResultID != inlineResultID && chosen.ResultID != inlineMergedResultID && chosen.ResultID != inlineBarsResultID {
 		id := chosen.ResultID
@@ -704,6 +758,22 @@ func handleChosenInlineResult(received time.Time, bot *tgbotapi.BotAPI, app *pix
 	if failure != "" {
 		showInlineDeliveryFailure(ctx, bot, chosen, failure)
 	}
+}
+
+func chosenPostLink(chosen *tgbotapi.ChosenInlineResult) (*url.URL, string) {
+	original, number := inlineQueryParts(chosen.Query)
+	link, _ := inlineQuerySelection(original, number)
+	if original == nil || !xLinkHosts[strings.ToLower(original.Host)] {
+		return link, ""
+	}
+	_, media := xMediaSelection(original)
+	if media == 0 && number >= 0 {
+		depthLink := withPostDepth(original, number)
+		if chosen.ResultID == inlinePostTextID || postImageTheme(chosen.ResultID, depthLink) != "" {
+			link = depthLink
+		}
+	}
+	return link, postImageTheme(chosen.ResultID, link)
 }
 
 func showInlineDeliveryFailure(ctx context.Context, bot *tgbotapi.BotAPI, chosen *tgbotapi.ChosenInlineResult, failure string) {
@@ -785,12 +855,12 @@ func editCachedInlineArtwork(ctx context.Context, bot *tgbotapi.BotAPI, db *sql.
 }
 
 func editInlineArtwork(ctx context.Context, bot *tgbotapi.BotAPI, app *pixiv.AppPixivAPI, db *sql.DB, chosen *tgbotapi.ChosenInlineResult, cacheChat string, previews *thumbnails, retry *inlineRetry) error {
-	link := inlineQueryLink(chosen.Query)
+	link, explicit := inlineQuerySelection(inlineQueryParts(chosen.Query))
 	if link == nil {
 		return fmt.Errorf("invalid artwork URL")
 	}
 
-	link, err := preferredInlineLink(ctx, db, chosen.From.ID, chosen.Query)
+	link, err := preferredInlineLink(ctx, db, chosen.From.ID, link, explicit)
 	if err != nil {
 		return err
 	}

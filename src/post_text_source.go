@@ -8,6 +8,24 @@ import (
 	"strconv"
 )
 
+func replyDepthLimit(depth int) int {
+	if depth < 0 {
+		return 3
+	}
+	return depth
+}
+
+func (p *fxRichPost) limitQuotes(depth int) {
+	if depth < 0 {
+		return
+	}
+	for depth > 0 && p.Quote != nil {
+		p = p.Quote
+		depth--
+	}
+	p.Quote = nil
+}
+
 func loadXPostThread(client *http.Client, link *url.URL) (post *fxRichPost, parents []*fxRichPost, more bool, err error) {
 	postLink := xPostLink(link)
 	post, err = fetchRichPost(client, postLink, "")
@@ -21,8 +39,10 @@ func loadXPostThread(client *http.Client, link *url.URL) (post *fxRichPost, pare
 		post.URL = postLink.String()
 	}
 
+	depth := xPostDepth(link)
+	post.limitQuotes(depth)
 	current := post
-	for len(parents) < 3 && current.ReplyingToStatus != "" {
+	for len(parents) < replyDepthLimit(depth) && current.ReplyingToStatus != "" {
 		id, parseErr := strconv.ParseUint(current.ReplyingToStatus, 10, 64)
 		if parseErr != nil || id == 0 {
 			log.Printf("invalid FxTwitter reply parent %q", current.ReplyingToStatus)
@@ -44,10 +64,13 @@ func loadXPostThread(client *http.Client, link *url.URL) (post *fxRichPost, pare
 		if parent.URL == "" {
 			parent.URL = parentLink.String()
 		}
+		if depth >= 0 {
+			parent.limitQuotes(depth - len(parents) - 1)
+		}
 		parents = append(parents, parent)
 		current = parent
 	}
-	more = more || current.ReplyingToStatus != ""
+	more = more || depth != 0 && current.ReplyingToStatus != ""
 	for i, j := 0, len(parents)-1; i < j; i, j = i+1, j-1 {
 		parents[i], parents[j] = parents[j], parents[i]
 	}

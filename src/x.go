@@ -89,7 +89,36 @@ func xPostLink(link *url.URL) *url.URL {
 		copy.Path = strings.Join(strings.Split(link.Path, "/")[:4], "/")
 		copy.RawPath = ""
 	}
+	if query := link.Query(); query.Has("depth") && xLinkHosts[strings.ToLower(link.Host)] {
+		query.Del("depth")
+		copy.RawQuery = query.Encode()
+	}
 	return &copy
+}
+
+func xPostDepth(link *url.URL) int {
+	depth, err := strconv.ParseUint(link.Query().Get("depth"), 10, strconv.IntSize-1)
+	if err != nil {
+		return -1
+	}
+	return int(depth)
+}
+
+func withPostDepth(link *url.URL, depth int) *url.URL {
+	post := xPostLink(link)
+	post.RawQuery, post.Fragment = "", ""
+	if depth >= 0 {
+		post.RawQuery = "depth=" + strconv.Itoa(depth)
+	}
+	return post
+}
+
+func postViewID(link *url.URL) string {
+	id := artworkID(xPostLink(link))
+	if depth := xPostDepth(link); depth >= 0 {
+		id += ":depth:" + strconv.Itoa(depth)
+	}
+	return id
 }
 
 var errXPostNotFound = errors.New("post not found (404)")

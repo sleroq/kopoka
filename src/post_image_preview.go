@@ -37,15 +37,9 @@ type postImagePreviewVariant struct {
 	err                      error
 }
 
-func postImagePreviewLink(link *url.URL) *url.URL {
-	post := xPostLink(link)
-	post.RawQuery, post.Fragment = "", ""
-	return post
-}
-
 func (t *thumbnails) startPostImagePreview(ctx context.Context, link *url.URL, zone string, translation translationSettings, themes ...string) *postImagePreviewWork {
-	link = postImagePreviewLink(link)
-	key := artworkID(xPostLink(link)) + ":" + zone + ":" + translation.key()
+	link = withPostDepth(link, xPostDepth(link))
+	key := postImagePreviewKey(link, zone, translation)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -165,7 +159,7 @@ func (work *postImagePreviewWork) duplicateBars() bool {
 func (t *thumbnails) duplicatePostImageBars(link *url.URL, zone string, translation translationSettings, work *postImagePreviewWork) bool {
 	if work == nil {
 		t.mu.Lock()
-		work = t.postImageWork[artworkID(xPostLink(link))+":"+zone+":"+translation.key()]
+		work = t.postImageWork[postImagePreviewKey(link, zone, translation)]
 		t.mu.Unlock()
 	}
 	if work != nil {
@@ -193,7 +187,7 @@ func (t *thumbnails) postImagePreview(ctx context.Context, link *url.URL, theme,
 	}
 	_, span := startInlineSpan(ctx, "post_image.preview_wait")
 	defer span.End()
-	link = postImagePreviewLink(link)
+	link = withPostDepth(link, xPostDepth(link))
 	t.mu.Lock()
 	variant := work.variants[theme]
 	t.mu.Unlock()
@@ -218,10 +212,14 @@ func (t *thumbnails) postImagePreview(ctx context.Context, link *url.URL, theme,
 	return t.postImagePlaceholder(strings.TrimSuffix(theme, "-bars"))
 }
 
+func postImagePreviewKey(link *url.URL, zone string, translation translationSettings) string {
+	return postViewID(link) + ":" + zone + ":" + translation.key()
+}
+
 func (t *thumbnails) existingPostImagePreview(link *url.URL, theme, zone string, translation translationSettings) *postImagePreviewVariant {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if work := t.postImageWork[artworkID(xPostLink(link))+":"+zone+":"+translation.key()]; work != nil {
+	if work := t.postImageWork[postImagePreviewKey(link, zone, translation)]; work != nil {
 		return work.variants[theme]
 	}
 	return nil

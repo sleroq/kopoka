@@ -27,8 +27,8 @@ type postTextPreviewWork struct {
 }
 
 func (t *thumbnails) startPostTextPreview(ctx context.Context, link *url.URL) *postTextPreviewWork {
-	link = xPostLink(link)
-	key := artworkID(link)
+	link = withPostDepth(link, xPostDepth(link))
+	key := postViewID(link)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for k, work := range t.postTextWork {
@@ -79,7 +79,7 @@ func (t *thumbnails) postTextPreview(ctx context.Context, link *url.URL, instant
 			address := *t.base
 			address.Path += "/post-text-preview"
 			address.RawQuery = url.Values{
-				"url": {xPostLink(link).String()},
+				"url": {withPostDepth(link, xPostDepth(link)).String()},
 				"v":   {strconv.Itoa(postTextPreviewVersion)},
 			}.Encode()
 			u := address.String()

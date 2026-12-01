@@ -310,11 +310,13 @@ func preparePostImageVariants(client *http.Client, link *url.URL, zone string, t
 	if err != nil {
 		return renderRequest{}, renderRequest{}, err
 	}
+	depth := xPostDepth(link)
+	source.limitQuotes(depth)
 	post, err := source.normalize(translation)
 	if err != nil {
 		return renderRequest{}, renderRequest{}, err
 	}
-	chain, more, err := source.replyChain(client, translation)
+	chain, more, err := source.replyChain(client, translation, depth)
 	if err != nil {
 		return renderRequest{}, renderRequest{}, err
 	}
@@ -354,9 +356,9 @@ func (p renderPost) inTimezone(location *time.Location) renderPost {
 	return p
 }
 
-func (p *fxRichPost) replyChain(client *http.Client, translation translationSettings) ([]renderPost, bool, error) {
+func (p *fxRichPost) replyChain(client *http.Client, translation translationSettings, depth int) ([]renderPost, bool, error) {
 	var chain []renderPost
-	for len(chain) < 3 && p.ReplyingToStatus != "" {
+	for len(chain) < replyDepthLimit(depth) && p.ReplyingToStatus != "" {
 		id, err := strconv.ParseUint(p.ReplyingToStatus, 10, 64)
 		if err != nil || id == 0 {
 			return nil, false, fmt.Errorf("invalid FxTwitter reply parent")
@@ -365,6 +367,9 @@ func (p *fxRichPost) replyChain(client *http.Client, translation translationSett
 		p, err = fetchRichPost(client, link, translation.Target)
 		if err != nil {
 			return nil, false, err
+		}
+		if depth >= 0 {
+			p.limitQuotes(depth - len(chain) - 1)
 		}
 		post, err := p.normalize(translation)
 		if err != nil {
@@ -375,7 +380,7 @@ func (p *fxRichPost) replyChain(client *http.Client, translation translationSett
 	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
 		chain[i], chain[j] = chain[j], chain[i]
 	}
-	return chain, p.ReplyingToStatus != "", nil
+	return chain, depth != 0 && p.ReplyingToStatus != "", nil
 }
 
 func (p renderPost) imageURLs() []string {
@@ -475,7 +480,7 @@ func renderPostImage(request renderRequest) ([]byte, error) {
 	return data, nil
 }
 func postImageID(link *url.URL, theme string) string {
-	return "post-image:" + theme + ":" + strings.TrimPrefix(artworkID(xPostLink(link)), "x:")
+	return "post-image:" + theme + ":" + strings.TrimPrefix(postViewID(link), "x:")
 }
 func postImageTheme(id string, link *url.URL) string {
 	for _, option := range postImageThemeCatalog {
@@ -500,6 +505,14 @@ func findPostImage(db *sql.DB, id, theme, zone string, translation translationSe
 	return media, err
 }
 func inlinePostImageResults(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, instant bool) []any {
+	return postImageOptions(ctx, db, user, link, previews, instant, false)
+}
+
+func inlinePostImagePlaceholders(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails) []any {
+	return postImageOptions(ctx, db, user, link, previews, true, true)
+}
+
+func postImageOptions(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, instant, placeholdersOnly bool) []any {
 	zone, err := loadUserTimezone(db, user)
 	if err != nil {
 		log.Printf("loading post image timezone: %v", err)
@@ -518,17 +531,20 @@ func inlinePostImageResults(ctx context.Context, db *sql.DB, user int64, link *u
 
 	ctx, span := startInlineSpan(ctx, "post_image.results")
 	defer span.End()
-	metadata := previews.start(ctx, xPostLink(link))
-	span.AddLink(trace.Link{SpanContext: metadata.spanContext})
-	onlyBarsResult := make(chan bool, 1)
-	go func() {
-		select {
-		case <-metadata.sourceDone:
-			onlyBarsResult <- metadata.moving || !metadata.sourceOK && !errors.Is(metadata.sourceErr, errNoXMedia)
-		case <-time.After(8 * time.Second):
-			onlyBarsResult <- true
-		}
-	}()
+	var onlyBarsResult chan bool
+	if !placeholdersOnly {
+		metadata := previews.start(ctx, xPostLink(link))
+		span.AddLink(trace.Link{SpanContext: metadata.spanContext})
+		onlyBarsResult = make(chan bool, 1)
+		go func() {
+			select {
+			case <-metadata.sourceDone:
+				onlyBarsResult <- metadata.moving || !metadata.sourceOK && !errors.Is(metadata.sourceErr, errNoXMedia)
+			case <-time.After(8 * time.Second):
+				onlyBarsResult <- true
+			}
+		}()
+	}
 	var work *postImagePreviewWork
 	var barsAvailable chan bool
 	if !instant {
@@ -546,7 +562,7 @@ func inlinePostImageResults(ctx context.Context, db *sql.DB, user int64, link *u
 
 	showBars := barsAvailable == nil || <-barsAvailable
 	duplicateBars := previews.duplicatePostImageBars(link, zone, translation, work)
-	onlyBars := <-onlyBarsResult
+	onlyBars := onlyBarsResult != nil && <-onlyBarsResult
 	var results []any
 	for i, result := range postImages {
 		image := <-result
@@ -559,7 +575,7 @@ func inlinePostImageResults(ctx context.Context, db *sql.DB, user int64, link *u
 
 func postImageResult(ctx context.Context, db *sql.DB, link *url.URL, theme, zone string, translation translationSettings, previews *thumbnails, work *postImagePreviewWork) map[string]any {
 	_, span := startInlineSpan(ctx, "post_image.cache_lookup")
-	media, err := findPostImage(db, artworkID(xPostLink(link)), theme, zone, translation)
+	media, err := findPostImage(db, postViewID(link), theme, zone, translation)
 	inlineSpanError(span, err)
 	span.SetAttributes(attribute.Bool("cache.hit", media.Type != ""))
 	span.End()
@@ -589,7 +605,7 @@ func postImageMedia(ctx context.Context, db *sql.DB, link *url.URL, theme, zone 
 	defer span.End()
 
 	_, lookup := startInlineSpan(ctx, "post_image.cache_lookup")
-	cached, err := findPostImage(db, artworkID(xPostLink(link)), theme, zone, translation)
+	cached, err := findPostImage(db, postViewID(link), theme, zone, translation)
 	inlineSpanError(lookup, err)
 	lookup.SetAttributes(attribute.Bool("cache.hit", cached.Type != ""))
 	lookup.End()
@@ -641,7 +657,7 @@ func postImageCaption(link *url.URL, request renderRequest) string {
 func savePostImage(db *sql.DB, link *url.URL, theme, zone string, translation translationSettings, kind, fileID, caption string) error {
 	_, err := db.Exec(`INSERT INTO post_image_cache(artwork_id,theme,timezone,translation_key,render_version,media_type,file_id,caption) VALUES(?,?,?,?,?,?,?,?)
  ON CONFLICT(artwork_id,theme,timezone,translation_key,render_version) DO UPDATE SET media_type=excluded.media_type,file_id=excluded.file_id,caption=excluded.caption`,
-		artworkID(xPostLink(link)), theme, zone, translation.key(), postImageVersion, kind, fileID, caption)
+		postViewID(link), theme, zone, translation.key(), postImageVersion, kind, fileID, caption)
 	return err
 }
 

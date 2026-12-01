@@ -52,6 +52,7 @@ type thumbnailWork struct {
 	photoCount    int
 	moving        bool
 	sourceOK      bool
+	hasContext    bool
 	sourceErr     error
 	caching       map[int]bool
 	data          []byte
@@ -520,6 +521,7 @@ func (t *thumbnails) generateWork(ctx context.Context, span trace.Span, link *ur
 	source, err := t.source(link)
 	inlineSpanError(fetch, err)
 	fetch.End()
+	w.hasContext = source.hasContext
 	w.sourceOK = err == nil
 	w.sourceErr = err
 	w.photoCount = len(source.media)
@@ -759,6 +761,7 @@ type thumbnailSource struct {
 	video      bool
 	media      []thumbnailMedia
 	pixivPages bool
+	hasContext bool
 }
 
 func (t *thumbnails) source(link *url.URL) (thumbnailSource, error) {
@@ -841,11 +844,12 @@ func (t *thumbnails) xSource(link *url.URL) (thumbnailSource, error) {
 	var response struct {
 		Code  int `json:"code"`
 		Tweet *struct {
-			Media  fxMedia `json:"media"`
-			Author struct {
+			Media            fxMedia `json:"media"`
+			ReplyingToStatus string  `json:"replying_to_status"`
+			Author           struct {
 				Name string `json:"name"`
 			} `json:"author"`
-			Quote struct {
+			Quote *struct {
 				Media fxMedia `json:"media"`
 			} `json:"quote"`
 		} `json:"tweet"`
@@ -860,7 +864,15 @@ func (t *thumbnails) xSource(link *url.URL) (thumbnailSource, error) {
 		return thumbnailSource{}, fmt.Errorf("FxTwitter API error %d", response.Code)
 	}
 
-	for _, videos := range [][]thumbnailMedia{response.Tweet.Media.Videos, response.Tweet.Quote.Media.Videos} {
+	source := thumbnailSource{
+		author:     response.Tweet.Author.Name,
+		hasContext: response.Tweet.ReplyingToStatus != "" || response.Tweet.Quote != nil,
+	}
+	var quote fxMedia
+	if response.Tweet.Quote != nil {
+		quote = response.Tweet.Quote.Media
+	}
+	for _, videos := range [][]thumbnailMedia{response.Tweet.Media.Videos, quote.Videos} {
 		for i := range videos {
 			if videos[i].Type == "" {
 				videos[i].Type = "video"
@@ -873,24 +885,24 @@ func (t *thumbnails) xSource(link *url.URL) (thumbnailSource, error) {
 		items = append(items, response.Tweet.Media.Videos...)
 	}
 	if len(items) == 0 {
-		items = response.Tweet.Quote.Media.All
+		items = quote.All
 		if len(items) == 0 {
-			items = append(items, response.Tweet.Quote.Media.Photos...)
-			items = append(items, response.Tweet.Quote.Media.Videos...)
+			items = append(items, quote.Photos...)
+			items = append(items, quote.Videos...)
 		}
 	}
 	if len(items) == 0 {
-		return thumbnailSource{}, errNoXMedia
+		return source, errNoXMedia
 	}
 	count := len(items)
 	kind, selected := xMediaSelection(link)
 	if selected > 0 {
 		if selected > count {
-			return thumbnailSource{}, fmt.Errorf("FxTwitter photo %d out of range", selected)
+			return source, fmt.Errorf("FxTwitter photo %d out of range", selected)
 		}
 		item := items[selected-1]
 		if !xMediaMatches(kind, item.Type) {
-			return thumbnailSource{}, fmt.Errorf("FxTwitter media %d does not match %s", selected, kind)
+			return source, fmt.Errorf("FxTwitter media %d does not match %s", selected, kind)
 		}
 		items = items[selected-1 : selected]
 	}
@@ -898,17 +910,18 @@ func (t *thumbnails) xSource(link *url.URL) (thumbnailSource, error) {
 		switch item.Type {
 		case "video", "gif":
 			if i == 0 && item.ThumbnailURL == "" {
-				return thumbnailSource{}, fmt.Errorf("FxTwitter preview missing")
+				return source, fmt.Errorf("FxTwitter preview missing")
 			}
 		case "", "photo":
 			if item.URL == "" {
-				return thumbnailSource{}, fmt.Errorf("FxTwitter preview missing")
+				return source, fmt.Errorf("FxTwitter preview missing")
 			}
 		default:
-			return thumbnailSource{}, fmt.Errorf("unsupported FxTwitter media type %q", item.Type)
+			return source, fmt.Errorf("unsupported FxTwitter media type %q", item.Type)
 		}
 	}
-	return thumbnailSource{media: items, author: response.Tweet.Author.Name}, nil
+	source.media = items
+	return source, nil
 }
 
 func (t *thumbnails) downloadSource(source thumbnailSource) ([]any, error) {
