@@ -20,9 +20,11 @@ import (
 )
 
 const inlineResultID = "artwork"
+const inlineCarouselResultID = "artwork:carousel"
 const inlineMergedResultID = "artwork:merged"
 const inlineBarsResultID = "artwork:merged:bars"
 const inlineFeedbackID = "feedback:"
+const inlineSlideshowLimit = 50
 
 func inlineFeedback(id, title, description, message string) map[string]any {
 	return map[string]any{
@@ -94,7 +96,21 @@ func inlineQueryLink(query string) *url.URL {
 	return link
 }
 
+type inlineQueryPart struct {
+	link   *url.URL
+	number int
+}
+
 func inlineQueryParts(query string) (*url.URL, int) {
+	parts := inlineQueryLinks(query)
+	if len(parts) == 0 {
+		return nil, -1
+	}
+	return parts[0].link, parts[0].number
+}
+
+func inlineQueryLinks(query string) []inlineQueryPart {
+	var parts []inlineQueryPart
 	words := strings.Fields(query)
 	for i, word := range words {
 		link := inlineLink(word)
@@ -104,14 +120,15 @@ func inlineQueryParts(query string) (*url.URL, int) {
 		if link.Host == "pixiv.net" || link.Host == "www.pixiv.net" {
 			link.RawQuery = ""
 		}
+		number := -1
 		if i+1 < len(words) && strings.Trim(words[i+1], "0123456789") == "" {
 			if n, err := strconv.Atoi(words[i+1]); err == nil {
-				return link, n
+				number = n
 			}
 		}
-		return link, -1
+		parts = append(parts, inlineQueryPart{link, number})
 	}
-	return nil, -1
+	return parts
 }
 
 func inlineQuerySelection(link *url.URL, n int) (*url.URL, bool) {
@@ -150,7 +167,13 @@ func inlinePhoto(photo previewPhoto) map[string]any {
 }
 
 func cachedInlineResult(ctx context.Context, a artwork, previews *thumbnails) map[string]any {
-	result := inlinePhoto(previews.savedPhoto(ctx, a))
+	var photo previewPhoto
+	if strings.HasPrefix(a.ID, inlineCarouselIDPrefix) {
+		photo = previewPhoto{fileID: a.Photos[0]}
+	} else {
+		photo = previews.savedPhoto(ctx, a)
+	}
+	result := inlinePhoto(photo)
 	result["id"], result["title"], result["description"] = a.ID, a.Author, a.Text
 	if len(a.Photos) == 1 && (strings.HasSuffix(a.ID, ":merged") || strings.HasSuffix(a.ID, ":merged:bars")) {
 		result["id"] = a.ID + ":preview"
@@ -580,28 +603,15 @@ func inlineQueryResults(ctx context.Context, db *sql.DB, query *tgbotapi.InlineQ
 		report.route = "history"
 		return inlineHistoryView(ctx, db, query, source, invert, previews)
 	}
-	if original, number := inlineQueryParts(query.Query); original != nil {
-		deadline := time.Now().Add(inlinePreviewBudget)
-		link, explicit := inlineQuerySelection(original, number)
-		report.route = "pixiv"
-		if xLinkHosts[strings.ToLower(original.Host)] {
-			report.route = "x"
-			if depthLink := inlinePostDepthLink(ctx, original, number, previews); depthLink != nil {
-				link, explicit = depthLink, false
-			}
-		}
-		link, err := preferredInlineLink(ctx, db, query.From.ID, link, explicit)
-		if err != nil {
-			log.Printf("loading photo preference: %v", err)
-			report.outcome = "preference_error"
-			return inlinePreferenceFailure(), ""
-		}
-		answer := inlineArtworkResultsWithin(ctx, db, query.From.ID, link, previews, explicit, time.Until(deadline))
-		if answer.cache != "" {
-			report.cache = answer.cache
-		}
-		report.outcome = answer.outcome
+	parts := inlineQueryLinks(query.Query)
+	if len(parts) > 1 {
+		report.route = "carousel"
+		answer := inlineCarouselResult(ctx, db, query.From.ID, parts, previews)
+		report.cache, report.outcome = answer.cache, answer.outcome
 		return answer.results, ""
+	}
+	if len(parts) == 1 {
+		return inlineSinglePostResults(ctx, db, query.From.ID, parts[0], previews, report), ""
 	}
 	report.route = "guide"
 	guide := "Search guide\n\n" +
@@ -612,6 +622,31 @@ func inlineQueryResults(ctx context.Context, db *sql.DB, query *tgbotapi.InlineQ
 		"• Use language target or language ignore to search languages.\n" +
 		"• Use tz to search time zones. Use /settings for more options."
 	return []any{inlineFeedback("guide", "Query not understood", "Select for a usage guide.", guide)}, ""
+}
+
+func inlineSinglePostResults(ctx context.Context, db *sql.DB, user int64, part inlineQueryPart, previews *thumbnails, report *inlineQueryReport) []any {
+	deadline := time.Now().Add(inlinePreviewBudget)
+	original, number := part.link, part.number
+	link, explicit := inlineQuerySelection(original, number)
+	report.route = "pixiv"
+	if xLinkHosts[strings.ToLower(original.Host)] {
+		report.route = "x"
+		if depthLink := inlinePostDepthLink(ctx, original, number, previews); depthLink != nil {
+			link, explicit = depthLink, false
+		}
+	}
+	link, err := preferredInlineLink(ctx, db, user, link, explicit)
+	if err != nil {
+		log.Printf("loading photo preference: %v", err)
+		report.outcome = "preference_error"
+		return inlinePreferenceFailure()
+	}
+	answer := inlineArtworkResultsWithin(ctx, db, user, link, previews, explicit, time.Until(deadline))
+	if answer.cache != "" {
+		report.cache = answer.cache
+	}
+	report.outcome = answer.outcome
+	return answer.results
 }
 
 func handleInlineQuery(received time.Time, bot *tgbotapi.BotAPI, db *sql.DB, query *tgbotapi.InlineQuery, previews *thumbnails) {
@@ -693,7 +728,7 @@ func handleChosenInlineResult(received time.Time, bot *tgbotapi.BotAPI, app *pix
 	}
 	link, theme := chosenPostLink(chosen)
 	cachedID, cachedPreview := strings.CutSuffix(chosen.ResultID, ":preview")
-	if !cachedPreview && theme == "" && chosen.ResultID != inlinePostTextID && chosen.ResultID != inlineResultID && chosen.ResultID != inlineMergedResultID && chosen.ResultID != inlineBarsResultID {
+	if !cachedPreview && theme == "" && chosen.ResultID != inlinePostTextID && chosen.ResultID != inlineResultID && chosen.ResultID != inlineCarouselResultID && chosen.ResultID != inlineMergedResultID && chosen.ResultID != inlineBarsResultID {
 		id := chosen.ResultID
 		if parent, index, ok := strings.Cut(id, ":item:"); ok {
 			if n, err := strconv.Atoi(index); err == nil && n >= 0 {
@@ -716,6 +751,8 @@ func handleChosenInlineResult(received time.Time, bot *tgbotapi.BotAPI, app *pix
 		route = "post_image"
 	case chosen.ResultID == inlinePostTextID:
 		route = "post_text"
+	case chosen.ResultID == inlineCarouselResultID:
+		route = "carousel"
 	case chosen.ResultID == inlineMergedResultID:
 		route = "merged"
 	case chosen.ResultID == inlineBarsResultID:
@@ -805,6 +842,8 @@ func deliverChosenInlineResult(ctx context.Context, bot *tgbotapi.BotAPI, app *p
 	defer cancel()
 	bot = telegramWithContext(bot, ctx)
 	switch route {
+	case "carousel":
+		return editInlineCarousel(ctx, bot, app, db, chosen, cacheChat, retry)
 	case "cached_artwork":
 		return editCachedInlineArtwork(ctx, bot, db, chosen, cachedID, retry)
 	case "post_image":
@@ -896,8 +935,8 @@ func editInlineArtwork(ctx context.Context, bot *tgbotapi.BotAPI, app *pixiv.App
 		}
 		return fmt.Errorf("artwork has no photos")
 	}
-	if len(photos) > 50 {
-		return fmt.Errorf("inline slideshow exceeds 50 photos: %d", len(photos))
+	if len(photos) > inlineSlideshowLimit {
+		return fmt.Errorf("inline slideshow exceeds %d photos: %d", inlineSlideshowLimit, len(photos))
 	}
 
 	uploading := inlineMediaProgress(bot, chosen.InlineMessageID, "Uploading")
