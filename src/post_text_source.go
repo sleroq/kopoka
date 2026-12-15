@@ -26,6 +26,25 @@ func (p *fxRichPost) limitQuotes(depth int) {
 	p.Quote = nil
 }
 
+// Only consult metadata already fetched for previews. Instant and fallback
+// results must not wait on extra requests to identify the source language.
+func (posts *xPostCache) offersTranslation(link *url.URL, translation translationSettings) bool {
+	depth := xPostDepth(link)
+	for level := 0; ; level++ {
+		post := posts.peekTranslation(link, translation.Target)
+		if post == nil || translation.translates(post.sourceLanguage()) {
+			return true
+		}
+		if post.Quote != nil && level != depth && translation.translates(post.Quote.sourceLanguage()) {
+			return true
+		}
+		if level >= replyDepthLimit(depth) || post.ReplyingToStatus == "" {
+			return false
+		}
+		link = &url.URL{Scheme: "https", Host: "x.com", Path: "/i/status/" + post.ReplyingToStatus}
+	}
+}
+
 func (p *fxRichPost) translateThreadText(translation translationSettings) {
 	for ; p != nil; p = p.Quote {
 		text, source := p.displayText(translation)

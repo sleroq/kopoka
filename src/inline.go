@@ -486,10 +486,18 @@ func inlinePostViews(ctx context.Context, db *sql.DB, user int64, link *url.URL,
 	}
 	translated := make(chan map[string]any, 1)
 	go func() {
+		if earlyPost != nil && !previews.xPosts.offersTranslation(link, translation) {
+			translated <- nil
+			return
+		}
 		translated <- inlinePostTextResult(ctx, link, previews, translation, instant, earlyPost, allowEarly)
 	}()
-	images := postImageOptions(ctx, db, user, link, previews, translation, instant, placeholdersOnly)
-	return append(images, <-original, <-translated)
+	results := postImageOptions(ctx, db, user, link, previews, translation, instant, placeholdersOnly)
+	results = append(results, <-original)
+	if option := <-translated; option != nil && previews.xPosts.offersTranslation(link, translation) {
+		results = append(results, option)
+	}
+	return results
 }
 
 func inlineArtworkFallback(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, explicit bool) artworkQueryAnswer {

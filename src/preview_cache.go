@@ -132,34 +132,39 @@ func (c *xPostCache) fetchDirect(client *http.Client, link *url.URL, key xPostCa
 }
 
 func (c *xPostCache) peek(link *url.URL) *fxRichPost {
+	return cloneRichPost(c.peekTranslation(link, ""), true)
+}
+
+// The returned post belongs to the cache and must not be modified.
+func (c *xPostCache) peekTranslation(link *url.URL, target string) *fxRichPost {
 	if c == nil {
 		return nil
 	}
 	id := artworkID(xPostLink(link))
 	c.mu.Lock()
-	var entry *cachedXPost
-	for _, e := range []*cachedXPost{c.entries[xPostCacheKey{id: id, target: ""}]} {
-		if e != nil {
-			entry = e
-			break
-		}
+	defer c.mu.Unlock()
+	post := c.entries[xPostCacheKey{id: id, target: target}].ready()
+	if post != nil && (target == "" || post.sourceLanguage() != "") {
+		return post
 	}
-	if entry == nil {
-		for k, e := range c.entries {
-			if k.id == id {
-				entry = e
-				break
+	for key, entry := range c.entries {
+		if key.id == id {
+			if other := entry.ready(); other != nil && (post == nil || other.sourceLanguage() != "") {
+				post = other
 			}
 		}
 	}
-	c.mu.Unlock()
+	return post
+}
+
+func (entry *cachedXPost) ready() *fxRichPost {
 	if entry == nil {
 		return nil
 	}
 	select {
 	case <-entry.done:
-		if entry.err == nil && entry.post != nil && time.Since(entry.fetched) < previewCacheTTL {
-			return cloneRichPost(entry.post, true)
+		if entry.err == nil && time.Since(entry.fetched) < previewCacheTTL {
+			return entry.post
 		}
 	default:
 	}

@@ -78,6 +78,11 @@ func previewTranslation(query url.Values, translation translationSettings) (tran
 	return translation, true
 }
 
+func (s translationSettings) translates(source string) bool {
+	primary, _, _ := strings.Cut(source, "-")
+	return s.Target != "" && !strings.EqualFold(primary, s.Target) && !s.ignores(source)
+}
+
 func (s translationSettings) ignores(code string) bool {
 	primary, _, _ := strings.Cut(strings.ToLower(code), "-")
 	return slices.Contains(s.Ignored, primary)

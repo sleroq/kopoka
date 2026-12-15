@@ -160,6 +160,17 @@ func (f *messagePreviewFixture) servePost(w http.ResponseWriter, path string) {
 			"text":   "A distinctive quotation",
 			"author": map[string]string{"name": "Quoted", "screen_name": "quoted"},
 		}
+	case "9", "9/en":
+		tweet["lang"] = "en-US"
+	case "10/en":
+		tweet["translation"] = map[string]string{"source_lang": "en", "text": "A distinctive post"}
+	case "11", "11/en":
+		tweet["lang"] = "ru"
+	case "12", "12/en":
+		tweet["lang"] = "en"
+		tweet["quote"] = map[string]any{
+			"lang": "ja", "text": "こんにちは", "author": map[string]string{"name": "Quoted", "screen_name": "quoted"},
+		}
 	case "7", "7/fr":
 		tweet["replying_to_status"] = "8"
 		tweet["quote"] = map[string]any{
@@ -286,6 +297,28 @@ func TestMessagePreviewVideoAndPostText(t *testing.T) {
 	}
 	for _, id := range []string{"x:2", "x:3"} {
 		awaitCachedThumbnail(t, p.db, id, 0)
+	}
+}
+
+func TestInlinePostTextTranslationAvailability(t *testing.T) {
+	f, p, bot := newMessagePreviewFixture(t)
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{"9", false}, {"10", false}, {"11", false}, {"12", true}, {"12 0", false},
+	} {
+		results := f.query(t, p, bot, "https://x.com/user/status/"+tc.query)
+		previewResult(t, results, inlinePostTextID)
+		var offered bool
+		for _, result := range results {
+			if result["id"] == inlineTranslatedPostTextID {
+				offered = true
+			}
+		}
+		if offered != tc.want {
+			t.Errorf("query %s: offered translation = %v, want %v", tc.query, offered, tc.want)
+		}
 	}
 }
 

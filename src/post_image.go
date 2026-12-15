@@ -104,6 +104,7 @@ type fxImage struct {
 	Formats      []fxVideoFormat `json:"formats"`
 }
 type fxRichPost struct {
+	Lang     string `json:"lang"`
 	ID       string `json:"id"`
 	URL      string `json:"url"`
 	Text     string `json:"text"`
@@ -157,16 +158,19 @@ type fxLinkCard struct {
 
 func (i fxImage) image() postImage { return postImage{URL: i.URL} }
 
+func (p *fxRichPost) sourceLanguage() string {
+	if p.Translation != nil && p.Translation.SourceLang != "" {
+		return p.Translation.SourceLang
+	}
+	return p.Lang
+}
+
 func (p *fxRichPost) displayText(translation translationSettings) (text, source string) {
-	t := p.Translation
-	if translation.Target == "" || t == nil || t.Text == "" || translation.ignores(t.SourceLang) {
+	source = p.sourceLanguage()
+	if p.Translation == nil || p.Translation.Text == "" || !translation.translates(source) {
 		return p.Text, ""
 	}
-	primary, _, _ := strings.Cut(t.SourceLang, "-")
-	if strings.EqualFold(primary, translation.Target) {
-		return p.Text, ""
-	}
-	return t.Text, languageName(t.SourceLang)
+	return p.Translation.Text, languageName(source)
 }
 
 func (p fxRichPost) normalize(translation translationSettings) (renderPost, error) {
