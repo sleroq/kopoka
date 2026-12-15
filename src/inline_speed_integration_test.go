@@ -324,3 +324,72 @@ func TestBatchedAsyncCacheDeletes(t *testing.T) {
 		t.Fatalf("delete calls after 429 = %v, want no retries (2 calls total)", got)
 	}
 }
+
+func TestInlineFallbackReturnsAllClickableOptions(t *testing.T) {
+	prevBudget := inlinePreviewBudget
+	inlinePreviewBudget = 200 * time.Millisecond
+	t.Cleanup(func() { inlinePreviewBudget = prevBudget })
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	answers := make(chan []map[string]any, 4)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"bot"}}`)
+		case strings.HasSuffix(r.URL.Path, "/answerInlineQuery"):
+			_ = r.ParseForm()
+			var res []map[string]any
+			if err := json.Unmarshal([]byte(r.FormValue("results")), &res); err != nil {
+				t.Error(err)
+			}
+			answers <- res
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+		default:
+			<-release
+			http.Error(w, "slow", http.StatusGatewayTimeout)
+		}
+	}))
+	defer server.Close()
+	defer releaseOnce.Do(func() { close(release) })
+
+	target, _ := url.Parse(server.URL)
+	original := http.DefaultTransport
+	http.DefaultTransport = redirectTransport{target, original}
+	defer func() { http.DefaultTransport = original }()
+
+	db := testArtworkDB(t)
+	bot, err := tgbotapi.NewBotAPIWithAPIEndpoint("token", server.URL+"/bot%s/%s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	previews := testPreviews(t, db, bot)
+	previews.client = &http.Client{Transport: redirectTransport{target, original}}
+
+	query := &tgbotapi.InlineQuery{ID: "q1", From: &tgbotapi.User{ID: 1}, Query: "https://x.com/user/status/700"}
+	handleInlineQuery(time.Now(), bot, db, query, previews)
+	results := <-answers
+	if len(results) != 9 {
+		t.Fatalf("fallback results = %d, want 9: %#v", len(results), results)
+	}
+	wantIDs := []string{
+		inlineResultID, inlineMergedResultID, inlineBarsResultID,
+		"post-image:light:700", "post-image:dark:700", "post-image:light-bars:700", "post-image:dark-bars:700",
+		inlinePostTextID, inlineTranslatedPostTextID,
+	}
+	for i, want := range wantIDs {
+		if results[i]["id"] != want {
+			t.Fatalf("result[%d] = %v, want %s", i, results[i]["id"], want)
+		}
+	}
+
+	explicit := &tgbotapi.InlineQuery{
+		ID: "q2", From: &tgbotapi.User{ID: 1}, Query: "https://x.com/user/status/701 2",
+	}
+	handleInlineQuery(time.Now(), bot, db, explicit, previews)
+	explicitResults := <-answers
+	if len(explicitResults) != 1 || explicitResults[0]["id"] != inlineResultID {
+		t.Fatalf("explicit fallback results = %#v, want single artwork", explicitResults)
+	}
+}

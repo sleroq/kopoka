@@ -387,13 +387,7 @@ func inlineArtworkResult(ctx context.Context, db *sql.DB, link *url.URL, preview
 	return artworkQueryResult{result, cache}
 }
 
-func inlineMergedResult(ctx context.Context, link *url.URL, previews *thumbnails, instant bool, bars bool) map[string]any {
-	ctx, span := startInlineSpan(ctx, "inline.variant.merged", attribute.Bool("preview.bars", bars))
-	defer span.End()
-	photo, ok := previews.mergedPhotoVariant(ctx, link, instant, bars)
-	if !ok {
-		return nil
-	}
+func inlineMergedPhotoResult(link *url.URL, photo previewPhoto, bars bool) map[string]any {
 	result := inlinePhoto(photo)
 	result["id"], result["title"] = inlineMergedResultID, "Merged"
 	if bars {
@@ -406,6 +400,24 @@ func inlineMergedResult(ctx context.Context, link *url.URL, previews *thumbnails
 	wait := map[string]any{"text": "Please wait…", "disabled": map[string]any{}}
 	result["reply_markup"] = map[string]any{"inline_keyboard": []any{[]any{wait}}}
 	return result
+}
+
+func inlineMergedResult(ctx context.Context, link *url.URL, previews *thumbnails, instant bool, bars bool) map[string]any {
+	ctx, span := startInlineSpan(ctx, "inline.variant.merged", attribute.Bool("preview.bars", bars))
+	defer span.End()
+	photo, ok := previews.mergedPhotoVariant(ctx, link, instant, bars)
+	if !ok {
+		return nil
+	}
+	return inlineMergedPhotoResult(link, photo, bars)
+}
+
+func inlineMergedFallbackResult(link *url.URL, previews *thumbnails, bars bool) map[string]any {
+	photo, ok := previews.mergedFallbackPhoto(link, bars)
+	if !ok {
+		return nil
+	}
+	return inlineMergedPhotoResult(link, photo, bars)
 }
 
 type artworkQueryAnswer struct {
@@ -442,7 +454,7 @@ func inlineArtworkResultsWithin(ctx context.Context, db *sql.DB, user int64, lin
 		if xPostDepth(link) >= 0 {
 			return inlinePostViewsFallback(ctx, db, user, link, previews)
 		}
-		return inlineArtworkFallback(ctx, db, link, previews)
+		return inlineArtworkFallback(ctx, db, user, link, previews, explicit)
 	}
 }
 
@@ -480,9 +492,26 @@ func inlinePostViews(ctx context.Context, db *sql.DB, user int64, link *url.URL,
 	return append(images, <-original, <-translated)
 }
 
-func inlineArtworkFallback(ctx context.Context, db *sql.DB, link *url.URL, previews *thumbnails) artworkQueryAnswer {
-	result := inlineArtworkResult(ctx, db, link, previews, true)
-	return artworkQueryAnswer{[]any{result.result}, result.cache, "fallback"}
+func inlineArtworkFallback(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, explicit bool) artworkQueryAnswer {
+	ctx = context.WithoutCancel(ctx)
+	art := inlineArtworkResult(ctx, db, link, previews, true)
+	var results []any
+	if art.result != nil {
+		results = append(results, art.result)
+	}
+	if explicit {
+		return artworkQueryAnswer{results, art.cache, "fallback"}
+	}
+	if result := inlineMergedFallbackResult(link, previews, false); result != nil {
+		results = append(results, result)
+	}
+	if result := inlineMergedFallbackResult(link, previews, true); result != nil {
+		results = append(results, result)
+	}
+	if xLinkHosts[strings.ToLower(link.Host)] {
+		results = append(results, inlinePostViews(ctx, db, user, link, previews, true, true)...)
+	}
+	return artworkQueryAnswer{results, art.cache, "fallback"}
 }
 
 func previewArtworkResults(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, explicit bool) artworkQueryAnswer {
@@ -512,7 +541,7 @@ func previewArtworkResults(ctx context.Context, db *sql.DB, user int64, link *ur
 				feedback := inlineFeedback("source", title, detail, title+". "+detail+"\n\n"+link.String())
 				return artworkQueryAnswer{[]any{feedback}, "miss", "not_found"}
 			}
-			return inlineArtworkFallback(ctx, db, link, previews)
+			return inlineArtworkFallback(ctx, db, user, link, previews, explicit)
 		}
 	}
 	if explicit {

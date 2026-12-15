@@ -348,6 +348,26 @@ func (t *thumbnails) mergedPlaceholderPhoto(bars bool) previewPhoto {
 	return previewPhoto{photoURL: address.String(), thumbnailURL: address.String(), width: 384, height: 384}
 }
 
+func (t *thumbnails) mergedFallbackPhoto(link *url.URL, bars bool) (previewPhoto, bool) {
+	if _, index := xMediaSelection(link); index > 0 || pixivPhotoIndex(link) > 0 {
+		return previewPhoto{}, false
+	}
+	t.mu.Lock()
+	work := t.work[link.String()]
+	t.mu.Unlock()
+	if work != nil {
+		select {
+		case <-work.sourceDone:
+			isX := xLinkHosts[strings.ToLower(link.Host)]
+			if work.sourceOK && (work.photoCount < 2 || (!bars && isX && work.moving)) {
+				return previewPhoto{}, false
+			}
+		default:
+		}
+	}
+	return t.mergedPlaceholderPhoto(bars), true
+}
+
 func (t *thumbnails) mergedPhoto(link *url.URL, instant bool) (previewPhoto, bool) {
 	return t.mergedPhotoVariant(context.Background(), link, instant, false)
 }

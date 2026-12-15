@@ -18,8 +18,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+var inlinePreviewBudget = 5 * time.Second
+
 const (
-	inlinePreviewBudget  = 3 * time.Second
 	inlineAnswerBudget   = 8 * time.Second
 	inlineDeliveryBudget = 2 * time.Minute
 )

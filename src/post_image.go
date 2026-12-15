@@ -561,6 +561,8 @@ func postImageOptions(ctx context.Context, db *sql.DB, user int64, link *url.URL
 			onlyBars = true
 		}
 		wait.Stop()
+	} else if previews != nil {
+		earlyPost = previews.xPosts.peek(xPostLink(link))
 	}
 
 	ownMedia := previewPostMedia(earlyPost)
@@ -587,7 +589,7 @@ func postImageOptions(ctx context.Context, db *sql.DB, user int64, link *url.URL
 	}
 
 	showBars := true
-	if allowEarly {
+	if allowEarly || (placeholdersOnly && earlyPost != nil) {
 		showBars = metaHasBars
 	} else if barsAvailable != nil {
 		showBars = <-barsAvailable
