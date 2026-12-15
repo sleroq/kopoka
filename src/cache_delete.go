@@ -49,6 +49,10 @@ func flushCacheDeletes(bot *tgbotapi.BotAPI) {
 	cacheDeletes.flush(bot)
 }
 
+func clearCacheDeletes() {
+	cacheDeletes.clear()
+}
+
 func cacheDeleteClientKey(bot *tgbotapi.BotAPI) any {
 	client := bot.Client
 	if scoped, ok := client.(inlineTelegramClient); ok {
@@ -164,6 +168,33 @@ func (d *cacheDeleter) flush(bot *tgbotapi.BotAPI) {
 
 		deleteCacheBatch(sendBot, key.chat, batch)
 		d.finishSend(key, target, false)
+	}
+}
+
+func (d *cacheDeleter) clear() {
+	for {
+		d.mu.Lock()
+		var wait chan struct{}
+		for k, q := range d.queues {
+			if q.timer != nil {
+				q.timer.Stop()
+				q.timer = nil
+			}
+			q.ids = nil
+			if q.sending {
+				if q.done == nil {
+					q.done = make(chan struct{})
+				}
+				wait = q.done
+				continue
+			}
+			delete(d.queues, k)
+		}
+		d.mu.Unlock()
+		if wait == nil {
+			return
+		}
+		<-wait
 	}
 }
 

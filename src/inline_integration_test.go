@@ -45,7 +45,10 @@ func testArtworkDB(t *testing.T) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() {
+		clearCacheDeletes()
+		_ = db.Close()
+	})
 	return db
 }
 

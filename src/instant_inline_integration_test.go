@@ -284,9 +284,11 @@ func TestInstantInlineSettingsFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	clearCacheDeletes()
 	guard := &instantNetworkGuard{target: target, base: base}
 	http.DefaultTransport = guard
 	defer func() {
+		clearCacheDeletes()
 		_ = db.Close()
 		http.DefaultClient.Transport.(*pixivTransport).pixiv.CloseIdleConnections()
 		http.DefaultTransport = original

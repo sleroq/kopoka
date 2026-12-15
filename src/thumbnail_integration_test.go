@@ -40,6 +40,7 @@ func testPreviews(t *testing.T, db *sql.DB, bot *tgbotapi.BotAPI) *thumbnails {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(clearCacheDeletes)
 	previews.client = &http.Client{Transport: offlinePreviewTransport{}}
 	return previews
 }
@@ -188,6 +189,7 @@ func TestInlineThumbnailFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(clearCacheDeletes)
 	previewServer := httptest.NewServer(previews)
 	defer previewServer.Close()
 	defer func() {
