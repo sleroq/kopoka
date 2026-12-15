@@ -160,15 +160,21 @@ func renderMotion(scene motionScene) (tgbotapi.FileBytes, string, error) {
 	defer cancel()
 	client := &http.Client{Timeout: 30 * time.Second}
 	sources := make([]motionSource, len(scene.Slots))
-	for i, slot := range scene.Slots {
+	fetchSlot := func(i int) error {
+		slot := scene.Slots[i]
 		path := filepath.Join(dir, fmt.Sprintf("source-%d", i))
 		if err := motionDownload(client, append([]string{slot.URL}, slot.FallbackURLs...), path); err != nil {
-			return tgbotapi.FileBytes{}, "", err
+			return err
 		}
-		sources[i], err = motionProbe(ctx, path)
+		src, err := motionProbe(ctx, path)
 		if err != nil {
-			return tgbotapi.FileBytes{}, "", err
+			return err
 		}
+		sources[i] = src
+		return nil
+	}
+	if err := downloadGallery(len(scene.Slots), fetchSlot, nil); err != nil {
+		return tgbotapi.FileBytes{}, "", err
 	}
 	return renderMotionFiles(ctx, dir, scene, sources)
 }
@@ -249,7 +255,7 @@ func renderMotionFiles(ctx context.Context, dir string, scene motionScene, sourc
 		args = append(args, "-map", fmt.Sprintf("%d:a:0", firstVideo+1), "-c:a", "aac")
 	}
 	args = append(args, "-t", strconv.FormatFloat(duration, 'f', 6, 64), "-r", "30",
-		"-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
+		"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
 		"-movflags", "+faststart", "-fs", strconv.Itoa(motionMaxBytes+1), output)
 	if _, err := motionCommand(ctx, "ffmpeg", args...); err != nil {
 		return empty, "", err
@@ -319,7 +325,7 @@ func mergeMotionMedia(media []xMedia, bars bool) (any, error) {
 	for i, img := range images {
 		rect := image.Rect(x, 0, x+widths[i], height)
 		panel := image.NewRGBA(image.Rect(0, 0, widths[i], height))
-		draw.CatmullRom.Scale(panel, panel.Bounds(), img, img.Bounds(), draw.Src, nil)
+		draw.BiLinear.Scale(panel, panel.Bounds(), img, img.Bounds(), draw.Src, nil)
 		radius := 0
 		if bars {
 			radius = max(1, height*12/905)
@@ -351,43 +357,57 @@ func mergeMotionMedia(media []xMedia, bars bool) (any, error) {
 func loadMotionPanels(ctx context.Context, dir string, media []xMedia) ([]image.Image, []motionSource, int, error) {
 	client := &http.Client{Timeout: 30 * time.Second}
 	images := make([]image.Image, len(media))
-	sources := make([]motionSource, 0, len(media))
-	height := 0
+	slotSources := make([]*motionSource, len(media))
 
-	for i, item := range media {
+	loadPanel := func(i int) error {
+		item := media[i]
 		path := filepath.Join(dir, fmt.Sprintf("input-%d", i))
 		if err := motionDownload(client, append([]string{item.URL}, item.FallbackURLs...), path); err != nil {
-			return nil, nil, 0, err
+			return err
 		}
 		if item.Type == "" || item.Type == "photo" {
 			data, err := os.ReadFile(path)
 			if err != nil {
-				return nil, nil, 0, err
+				return err
 			}
-			images[i], _, err = image.Decode(bytes.NewReader(data))
+			img, _, err := image.Decode(bytes.NewReader(data))
 			if err != nil {
-				return nil, nil, 0, fmt.Errorf("decode photo: %w", err)
+				return fmt.Errorf("decode photo: %w", err)
 			}
-		} else {
-			source, err := motionProbe(ctx, path)
-			if err != nil {
-				return nil, nil, 0, err
-			}
-			frame := filepath.Join(dir, fmt.Sprintf("frame-%d.png", i))
-			if _, err := motionCommand(ctx, "ffmpeg", "-v", "error", "-y", "-i", path, "-frames:v", "1", frame); err != nil {
-				return nil, nil, 0, err
-			}
-			data, err := os.ReadFile(frame)
-			if err != nil {
-				return nil, nil, 0, err
-			}
-			images[i], _, err = image.Decode(bytes.NewReader(data))
-			if err != nil {
-				return nil, nil, 0, err
-			}
-			sources = append(sources, source)
+			images[i] = img
+			return nil
 		}
+		source, err := motionProbe(ctx, path)
+		if err != nil {
+			return err
+		}
+		frame := filepath.Join(dir, fmt.Sprintf("frame-%d.png", i))
+		if _, err := motionCommand(ctx, "ffmpeg", "-v", "error", "-y", "-i", path, "-frames:v", "1", frame); err != nil {
+			return err
+		}
+		data, err := os.ReadFile(frame)
+		if err != nil {
+			return err
+		}
+		img, _, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
+			return err
+		}
+		images[i] = img
+		slotSources[i] = &source
+		return nil
+	}
+	if err := downloadGallery(len(media), loadPanel, nil); err != nil {
+		return nil, nil, 0, err
+	}
+
+	sources := make([]motionSource, 0, len(media))
+	height := 0
+	for i := range media {
 		height = max(height, images[i].Bounds().Dy())
+		if slotSources[i] != nil {
+			sources = append(sources, *slotSources[i])
+		}
 	}
 	return images, sources, height, nil
 }

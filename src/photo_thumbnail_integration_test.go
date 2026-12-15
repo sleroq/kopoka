@@ -106,14 +106,14 @@ func TestSelectedPhotoThumbnailHTTP(t *testing.T) {
 	}
 	api.mu.Lock()
 	defer api.mu.Unlock()
-	if fmt.Sprint(api.paths) != "[/user/status/30 /user/status/30 /user/status/30 /user/status/31 /user/status/30 /user/status/30 /user/status/32 /user/status/32 /user/status/33 /missing /user/status/33]" {
+	if fmt.Sprint(api.paths) != "[/user/status/30 /user/status/31 /user/status/32 /user/status/33 /missing]" {
 		t.Errorf("FxTwitter paths: %v", api.paths)
 	}
 	downloads := map[string]int{}
 	for _, path := range api.downloads {
 		downloads[path]++
 	}
-	if len(api.downloads) != 10 || downloads["/p0"] != 8 || downloads["/p1"] != 2 {
+	if len(api.downloads) != 2 || downloads["/p0"] != 1 || downloads["/p1"] != 1 {
 		t.Errorf("image downloads: %v", api.downloads)
 	}
 }

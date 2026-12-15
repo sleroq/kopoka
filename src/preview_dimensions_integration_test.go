@@ -119,7 +119,7 @@ func (f *previewFlowServer) serve(w http.ResponseWriter, r *http.Request) {
 		} else {
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":1,"photo":[{"file_id":"art-file"}]}}`)
 		}
-	case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/sendChatAction"), strings.HasSuffix(r.URL.Path, "/setMessageReaction"), strings.HasSuffix(r.URL.Path, "/editMessageMedia"):
+	case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/deleteMessages"), strings.HasSuffix(r.URL.Path, "/sendChatAction"), strings.HasSuffix(r.URL.Path, "/setMessageReaction"), strings.HasSuffix(r.URL.Path, "/editMessageMedia"):
 		_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 	default:
 		f.t.Errorf("unexpected request %s", r.URL.Path)
@@ -274,7 +274,7 @@ func TestPreviewWarmupAfterSave(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			if mode == "inline-after-preview" && f.source3.Load() != 4 {
+			if mode == "inline-after-preview" && f.source3.Load() != 2 {
 				t.Fatalf("source requests with existing preview: %d", f.source3.Load())
 			}
 			f.release()
@@ -348,7 +348,7 @@ func TestMergedInlinePreview(t *testing.T) {
 			query := &tgbotapi.InlineQuery{ID: "q", From: &tgbotapi.User{ID: 1}, Query: "https://x.com/user/status/" + tc.id}
 			handleInlineQuery(time.Now(), bot, previews.db, query, previews)
 			results := <-f.answers
-			if len(results) != 8 || results[7]["id"] != "post:text" || results[1]["id"] != inlineMergedResultID {
+			if len(results) != 9 || results[7]["id"] != "post:text" || results[8]["id"] != inlineTranslatedPostTextID || results[1]["id"] != inlineMergedResultID {
 				t.Fatalf("results: %#v", results)
 			}
 
@@ -379,7 +379,7 @@ func TestMergedInlinePreview(t *testing.T) {
 
 			work := previews.start(context.Background(), inlineLink(query.Query))
 			<-work.done
-			if f.sourceCalls.Load() != 3 || f.imageCalls.Load() != 3 {
+			if f.sourceCalls.Load() != 2 || f.imageCalls.Load() != 2 {
 				t.Fatalf("requests: source=%d images=%d", f.sourceCalls.Load(), f.imageCalls.Load())
 			}
 			if work.actual != tc.actual || work.photoCount != 2 {
@@ -446,7 +446,7 @@ func TestMergedInlineSingletonAndInstant(t *testing.T) {
 	}
 	query := &tgbotapi.InlineQuery{ID: "q", From: &tgbotapi.User{ID: 1}, Query: link.String()}
 	handleInlineQuery(time.Now(), bot, previews.db, query, previews)
-	if results := <-f.answers; len(results) != 6 || results[5]["id"] != "post:text" {
+	if results := <-f.answers; len(results) != 7 || results[5]["id"] != "post:text" || results[6]["id"] != inlineTranslatedPostTextID {
 		t.Fatalf("cached singleton: %#v", results)
 	}
 	if _, ok := previews.mergedPhoto(link, true); ok {

@@ -1,5 +1,8 @@
-use anyhow::{Context, Result};
+use std::io::Cursor;
+
+use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use image::{DynamicImage, ImageBuffer, ImageReader, Rgba, codecs::jpeg::JpegEncoder, imageops};
 use serde::Deserialize;
 use takumi::{prelude::*, write_image};
 
@@ -7,6 +10,8 @@ use takumi::{prelude::*, write_image};
 pub struct Preview {
     bot: String,
     blocks: Vec<Block>,
+    #[serde(default)]
+    thumbnail_max_dim: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -76,7 +81,14 @@ fn media(encoded: &str, video: bool, count: usize) -> Result<Node> {
     let bytes = STANDARD
         .decode(encoded)
         .context("invalid preview image base64")?;
-    let image = image::load_from_memory(&bytes).context("invalid preview image")?;
+    let (img_w, img_h) = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .context("invalid preview image")?
+        .into_dimensions()
+        .context("invalid preview image")?;
+    if img_w == 0 || img_h == 0 {
+        bail!("empty preview image");
+    }
     let width = 344.0;
     // Let portrait videos fill the bubble up to a 9:16 frame, then fit without cropping.
     let (max_height, fit) = if video {
@@ -84,7 +96,7 @@ fn media(encoded: &str, video: bool, count: usize) -> Result<Node> {
     } else {
         (400.0, "cover")
     };
-    let height = (width * image.height() as f32 / image.width() as f32).clamp(70.0, max_height);
+    let height = (width * img_h as f32 / img_w as f32).clamp(70.0, max_height);
     let mut nodes = vec![styled(
         Node::image(bytes),
         &format!("width:{width}px;height:{height}px;object-fit:{fit};flex-shrink:0"),
@@ -121,7 +133,7 @@ fn media(encoded: &str, video: bool, count: usize) -> Result<Node> {
     ))
 }
 
-pub fn render(preview: Preview) -> Result<Vec<u8>> {
+pub fn render(preview: Preview, fonts: &Fonts) -> Result<Vec<u8>> {
     let mut nodes = Vec::new();
     if !preview.bot.is_empty() {
         nodes.push(column(
@@ -176,35 +188,43 @@ pub fn render(preview: Preview) -> Result<Vec<u8>> {
         "width:344px;padding:12px 0;gap:8px;background:#253743;border-radius:14px;overflow:hidden",
     );
     let root = column(vec![bubble], "width:384px;padding:20px;background:#17252f");
-    let mut fonts = Fonts::default();
-    for bytes in [
-        include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice(),
-        include_bytes!("../assets/fonts/Inter-Bold.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSans-Regular.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSansCJKsc-Regular.otf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSansMath-Regular.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoColorEmoji.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSansArabic[wght].ttf").as_slice(),
-    ] {
-        fonts
-            .register(FontResource::new(bytes))
-            .context("register embedded font")?;
-    }
     let options = RenderOptions::builder()
         .viewport(Viewport::new((Some(768), None)).with_device_pixel_ratio(2.0))
         .node(root)
-        .fonts(&fonts)
+        .fonts(fonts)
         .build();
     let bitmap = takumi::render(options).context("render preview")?;
-    let mut output = Vec::new();
+    let mut large = Vec::new();
     write_image(
         &bitmap,
-        &mut output,
+        &mut large,
         OutputFormat::Jpeg {
             quality: Quality::new(85),
         },
     )
     .context("encode preview JPEG")?;
-    Ok(output)
+    let Some(max_dim) = preview.thumbnail_max_dim.filter(|&d| d > 0) else {
+        return Ok(large);
+    };
+    let width = bitmap.width();
+    let height = bitmap.height();
+    let longest = width.max(height).max(1);
+    let small_w = ((width as f64 * max_dim as f64 / longest as f64).round() as u32).max(1);
+    let small_h = ((height as f64 * max_dim as f64 / longest as f64).round() as u32).max(1);
+    let rgba = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, bitmap.as_raw())
+        .context("preview bitmap buffer mismatch")?;
+    let small_bitmap = imageops::resize(&rgba, small_w, small_h, imageops::FilterType::Triangle);
+    let small_rgb = DynamicImage::ImageRgba8(small_bitmap).to_rgb8();
+    let mut small = Vec::new();
+    JpegEncoder::new_with_quality(&mut small, 90)
+        .encode_image(&small_rgb)
+        .context("encode preview thumbnail JPEG")?;
+    let large_len = u32::try_from(large.len()).context("preview JPEG too large")?;
+    let mut packed = Vec::with_capacity(12 + large.len() + small.len());
+    packed.extend_from_slice(&width.to_be_bytes());
+    packed.extend_from_slice(&height.to_be_bytes());
+    packed.extend_from_slice(&large_len.to_be_bytes());
+    packed.extend_from_slice(&large);
+    packed.extend_from_slice(&small);
+    Ok(packed)
 }

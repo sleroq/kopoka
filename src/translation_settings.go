@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -38,10 +39,43 @@ func loadTranslationSettings(db *sql.DB, user int64) (translationSettings, error
 	return s, err
 }
 
-func (s translationSettings) key() string {
+func (s translationSettings) ignoredCodes() string {
 	ignored := slices.Clone(s.Ignored)
 	slices.Sort(ignored)
-	return s.Target + ":" + strings.Join(ignored, ",")
+	return strings.Join(ignored, ",")
+}
+
+func (s translationSettings) key() string {
+	return s.Target + ":" + s.ignoredCodes()
+}
+
+func (s translationSettings) setPreviewParams(q url.Values) {
+	q.Set("target", s.Target)
+	q.Set("ignored", s.ignoredCodes())
+}
+
+func previewTranslation(query url.Values, translation translationSettings) (translationSettings, bool) {
+	if !query.Has("target") && !query.Has("ignored") {
+		return translation, true
+	}
+	if query.Has("target") {
+		translation.Target = query.Get("target")
+	}
+	if query.Has("ignored") {
+		translation.Ignored = nil
+		if query.Get("ignored") != "" {
+			translation.Ignored = strings.Split(query.Get("ignored"), ",")
+		}
+	}
+	if !validTranslationLanguage(translation.Target) {
+		return translation, false
+	}
+	for _, code := range translation.Ignored {
+		if !validTranslationLanguage(code) {
+			return translation, false
+		}
+	}
+	return translation, true
 }
 
 func (s translationSettings) ignores(code string) bool {

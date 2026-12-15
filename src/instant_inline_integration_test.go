@@ -186,7 +186,7 @@ func (s *instantSettingsScenario) inline(user int64, link string, merged bool) m
 	s.previews = previews
 	handleInlineQuery(time.Now(), s.bot, s.db, query, previews)
 	results := s.api.snapshot().results
-	want := 8
+	want := 9
 	if strings.Contains(link, "pixiv.net") {
 		want = 3
 	} else if merged {
@@ -201,10 +201,10 @@ func (s *instantSettingsScenario) inline(user int64, link string, merged bool) m
 		s.t.Fatalf("inline results: %#v", results)
 	}
 	if !strings.Contains(link, "pixiv.net") {
-		if results[len(results)-1]["id"] != "post:text" {
+		if results[len(results)-2]["id"] != inlinePostTextID || results[len(results)-1]["id"] != inlineTranslatedPostTextID {
 			s.t.Fatalf("inline results: %#v", results)
 		}
-		if merged && (results[len(results)-3]["id"] != postImageID(inlineLink(link), "light-bars") || results[len(results)-2]["id"] != postImageID(inlineLink(link), "dark-bars")) {
+		if merged && (results[len(results)-4]["id"] != postImageID(inlineLink(link), "light-bars") || results[len(results)-3]["id"] != postImageID(inlineLink(link), "dark-bars")) {
 			s.t.Fatalf("inline results: %#v", results)
 		}
 	}

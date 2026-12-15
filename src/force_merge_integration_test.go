@@ -79,7 +79,7 @@ func TestInlineForceMerge(t *testing.T) {
 	previews := testPreviews(t, db, bot)
 	previews.client = &http.Client{Transport: redirectTransport{target, original}}
 	handleInlineQuery(time.Now(), bot, db, query, previews)
-	if len(answer) != 8 || answer[7]["id"] != "post:text" || answer[0]["id"] != inlineResultID || answer[1]["id"] != inlineMergedResultID || answer[2]["id"] != inlineBarsResultID {
+	if len(answer) != 9 || answer[7]["id"] != "post:text" || answer[8]["id"] != inlineTranslatedPostTextID || answer[0]["id"] != inlineResultID || answer[1]["id"] != inlineMergedResultID || answer[2]["id"] != inlineBarsResultID {
 		t.Fatalf("uncached: %#v", answer)
 	}
 
@@ -88,7 +88,7 @@ func TestInlineForceMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	handleInlineQuery(time.Now(), bot, db, query, previews)
-	if len(answer) != 8 || answer[7]["id"] != "post:text" || answer[0]["id"] != "x:42" || answer[1]["id"] != inlineMergedResultID || answer[2]["id"] != inlineBarsResultID {
+	if len(answer) != 9 || answer[7]["id"] != "post:text" || answer[8]["id"] != inlineTranslatedPostTextID || answer[0]["id"] != "x:42" || answer[1]["id"] != inlineMergedResultID || answer[2]["id"] != inlineBarsResultID {
 		t.Fatalf("cached: %#v", answer)
 	}
 

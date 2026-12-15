@@ -26,9 +26,23 @@ func (p *fxRichPost) limitQuotes(depth int) {
 	p.Quote = nil
 }
 
+func (p *fxRichPost) translateThreadText(translation translationSettings) {
+	for ; p != nil; p = p.Quote {
+		text, source := p.displayText(translation)
+		if source != "" {
+			text = "Translated from " + source + "\n" + text
+		}
+		p.Text = text
+	}
+}
+
 func loadXPostThread(client *http.Client, link *url.URL) (post *fxRichPost, parents []*fxRichPost, more bool, err error) {
+	return loadXPostThreadCached(client, link, nil, translationSettings{})
+}
+
+func loadXPostThreadCached(client *http.Client, link *url.URL, posts *xPostCache, translation translationSettings) (post *fxRichPost, parents []*fxRichPost, more bool, err error) {
 	postLink := xPostLink(link)
-	post, err = fetchRichPost(client, postLink, "")
+	post, err = posts.fetch(client, postLink, translation.Target)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -41,6 +55,7 @@ func loadXPostThread(client *http.Client, link *url.URL) (post *fxRichPost, pare
 
 	depth := xPostDepth(link)
 	post.limitQuotes(depth)
+	post.translateThreadText(translation)
 	current := post
 	for len(parents) < replyDepthLimit(depth) && current.ReplyingToStatus != "" {
 		id, parseErr := strconv.ParseUint(current.ReplyingToStatus, 10, 64)
@@ -50,7 +65,7 @@ func loadXPostThread(client *http.Client, link *url.URL) (post *fxRichPost, pare
 			break
 		}
 		parentLink := &url.URL{Scheme: "https", Host: "x.com", Path: "/i/status/" + strconv.FormatUint(id, 10)}
-		parent, fetchErr := fetchRichPost(client, parentLink, "")
+		parent, fetchErr := posts.fetch(client, parentLink, translation.Target)
 		if fetchErr != nil {
 			log.Printf("fetching FxTwitter reply parent %s: %v", parentLink, fetchErr)
 			more = true
@@ -67,6 +82,7 @@ func loadXPostThread(client *http.Client, link *url.URL) (post *fxRichPost, pare
 		if depth >= 0 {
 			parent.limitQuotes(depth - len(parents) - 1)
 		}
+		parent.translateThreadText(translation)
 		parents = append(parents, parent)
 		current = parent
 	}

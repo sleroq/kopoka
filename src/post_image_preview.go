@@ -38,6 +38,14 @@ type postImagePreviewVariant struct {
 }
 
 func (t *thumbnails) startPostImagePreview(ctx context.Context, link *url.URL, zone string, translation translationSettings, themes ...string) *postImagePreviewWork {
+	exact := make([]string, 0, len(themes)*2)
+	for _, base := range themes {
+		exact = append(exact, base, base+"-bars")
+	}
+	return t.startPostImageThemes(ctx, link, zone, translation, exact...)
+}
+
+func (t *thumbnails) startPostImageThemes(ctx context.Context, link *url.URL, zone string, translation translationSettings, exactThemes ...string) *postImagePreviewWork {
 	link = withPostDepth(link, xPostDepth(link))
 	key := postImagePreviewKey(link, zone, translation)
 
@@ -59,7 +67,10 @@ func (t *thumbnails) startPostImagePreview(ctx context.Context, link *url.URL, z
 			_, queue := startInlineSpan(workCtx, "preview.worker_wait")
 			t.workers <- struct{}{}
 			queue.End()
-			work.request, work.bars, work.prepareErr = preparePostImageVariants(t.client, link, zone, translation, true)
+			req, barsReq, prepErr := preparePostImageVariantsCached(
+				t.client, link, zone, translation, true, t.xPosts, t.mediaCache,
+			)
+			work.request, work.bars, work.prepareErr = req, barsReq, prepErr
 			inlineSpanError(span, work.prepareErr)
 			work.barsKnown = work.prepareErr == nil
 			work.hasBars = work.bars.Post.Media.hasBars()
@@ -67,10 +78,8 @@ func (t *thumbnails) startPostImagePreview(ctx context.Context, link *url.URL, z
 			<-t.workers
 		}()
 	}
-	for _, base := range themes {
-		for _, theme := range []string{base, base + "-bars"} {
-			t.startPostImageVariant(ctx, work, link, key, theme)
-		}
+	for _, theme := range exactThemes {
+		t.startPostImageVariant(ctx, work, link, key, theme)
 	}
 	return work
 }
@@ -93,16 +102,24 @@ func (t *thumbnails) startPostImageVariant(ctx context.Context, work *postImageP
 		_, wait := startInlineSpan(ctx, "preview.prepare_wait")
 		<-work.prepared
 		wait.End()
-		if bars && work.duplicateBars() {
+		if bars && (work.duplicateBars() || work.barsKnown && !work.hasBars) {
 			t.mu.Lock()
 			normal := work.variants[strings.TrimSuffix(theme, "-bars")]
 			t.mu.Unlock()
-			<-normal.done
-			variant.request = normal.request
-			variant.data, variant.preview, variant.thumbnail = normal.data, normal.preview, normal.thumbnail
-			variant.width, variant.height = normal.width, normal.height
-			variant.caption, variant.err = normal.caption, normal.err
-			close(variant.done)
+			if normal != nil {
+				<-normal.done
+				variant.request = normal.request
+				variant.data, variant.preview, variant.thumbnail = normal.data, normal.preview, normal.thumbnail
+				variant.width, variant.height = normal.width, normal.height
+				variant.caption, variant.err = normal.caption, normal.err
+				close(variant.done)
+			} else {
+				_, queue := startInlineSpan(ctx, "preview.worker_wait")
+				t.workers <- struct{}{}
+				queue.End()
+				variant.render(ctx, t, link, work.bars, theme, work.prepareErr)
+				<-t.workers
+			}
 		} else {
 			_, queue := startInlineSpan(ctx, "preview.worker_wait")
 			t.workers <- struct{}{}
@@ -172,16 +189,40 @@ func (t *thumbnails) duplicatePostImageBars(link *url.URL, zone string, translat
 	return false
 }
 
-func (work *postImagePreviewWork) postImageHasBars() bool {
+func (work *postImagePreviewWork) postImageHasBars(ctx context.Context) bool {
+	wait := time.NewTimer(8 * time.Second)
+	defer wait.Stop()
 	select {
 	case <-work.prepared:
 		return !work.barsKnown || work.hasBars
-	case <-time.After(8 * time.Second):
+	case <-ctx.Done():
+		return true
+	case <-wait.C:
 		return true
 	}
 }
 
+func (t *thumbnails) postImagePreviewURL(link *url.URL, theme, zone string, translation translationSettings, width, height int, fallback bool) previewPhoto {
+	address := *t.base
+	address.Path += "/post-image-preview"
+	q := url.Values{
+		"url": {withPostDepth(link, xPostDepth(link)).String()}, "theme": {theme},
+		"tz": {zone}, "v": {strconv.Itoa(postImageVersion)}, "frame": {strconv.Itoa(thumbnailRenderVersion)},
+	}
+	translation.setPreviewParams(q)
+	if fallback {
+		q.Set("fb", "1")
+	}
+	address.RawQuery = q.Encode()
+	u := address.String()
+	return previewPhoto{photoURL: u + "&size=large", thumbnailURL: u, width: width, height: height}
+}
+
 func (t *thumbnails) postImagePreview(ctx context.Context, link *url.URL, theme, zone string, translation translationSettings, work *postImagePreviewWork) previewPhoto {
+	return t.postImagePreviewEarly(ctx, link, theme, zone, translation, work, nil, false)
+}
+
+func (t *thumbnails) postImagePreviewEarly(ctx context.Context, link *url.URL, theme, zone string, translation translationSettings, work *postImagePreviewWork, earlyPost *fxRichPost, allowEarly bool) previewPhoto {
 	if work == nil {
 		return t.postImagePlaceholder(strings.TrimSuffix(theme, "-bars"))
 	}
@@ -191,22 +232,40 @@ func (t *thumbnails) postImagePreview(ctx context.Context, link *url.URL, theme,
 	t.mu.Lock()
 	variant := work.variants[theme]
 	t.mu.Unlock()
+	if variant == nil {
+		return t.postImagePlaceholder(strings.TrimSuffix(theme, "-bars"))
+	}
 	span.AddLink(trace.Link{SpanContext: variant.spanContext})
+
 	select {
 	case <-variant.done:
 		if variant.err == nil {
-			address := *t.base
-			address.Path += "/post-image-preview"
-			address.RawQuery = url.Values{
-				"url": {link.String()}, "theme": {theme},
-				"tz": {zone}, "target": {translation.Target}, "ignored": {strings.SplitN(translation.key(), ":", 2)[1]}, "v": {strconv.Itoa(postImageVersion)}, "frame": {strconv.Itoa(thumbnailRenderVersion)},
-			}.Encode()
-			u := address.String()
-			return previewPhoto{photoURL: u + "&size=large", thumbnailURL: u, width: variant.width, height: variant.height}
+			return t.postImagePreviewURL(link, theme, zone, translation, variant.width, variant.height, false)
 		}
 		inlineSpanError(span, variant.err)
 		log.Printf("generating post image preview for %s (%s): %v", link, theme, variant.err)
-	case <-time.After(8 * time.Second):
+		return t.postImagePlaceholder(strings.TrimSuffix(theme, "-bars"))
+	default:
+	}
+
+	if allowEarly {
+		w, h := estimatePostImageDimensions(earlyPost, t.botUsername())
+		return t.postImagePreviewURL(link, theme, zone, translation, w, h, true)
+	}
+
+	wait := time.NewTimer(8 * time.Second)
+	defer wait.Stop()
+	select {
+	case <-variant.done:
+		if variant.err == nil {
+			return t.postImagePreviewURL(link, theme, zone, translation, variant.width, variant.height, false)
+		}
+		inlineSpanError(span, variant.err)
+		log.Printf("generating post image preview for %s (%s): %v", link, theme, variant.err)
+	case <-ctx.Done():
+		w, h := estimatePostImageDimensions(earlyPost, t.botUsername())
+		return t.postImagePreviewURL(link, theme, zone, translation, w, h, true)
+	case <-wait.C:
 		inlineSpanError(span, context.DeadlineExceeded)
 	}
 	return t.postImagePlaceholder(strings.TrimSuffix(theme, "-bars"))
@@ -261,12 +320,12 @@ func (t *thumbnails) servePostImagePreview(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	translation, ok := postImagePreviewTranslation(r.URL.Query())
+	translation, ok := previewTranslation(r.URL.Query(), defaultTranslationSettings())
 	if !ok {
 		http.Error(w, "invalid translation settings", http.StatusBadRequest)
 		return
 	}
-	work := t.startPostImagePreview(ctx, link, zone, translation, strings.TrimSuffix(theme, "-bars"))
+	work := t.startPostImageThemes(ctx, link, zone, translation, theme)
 	t.mu.Lock()
 	variant := work.variants[theme]
 	t.mu.Unlock()
@@ -278,6 +337,12 @@ func (t *thumbnails) servePostImagePreview(w http.ResponseWriter, r *http.Reques
 		if variant.err != nil {
 			inlineSpanError(span, variant.err)
 			log.Printf("generating post image preview for %s (%s): %v", link, theme, variant.err)
+			if r.URL.Query().Get("fb") == "1" {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Content-Type", "image/jpeg")
+				_, _ = w.Write(t.postImages[strings.TrimSuffix(theme, "-bars")])
+				return
+			}
 			http.Error(w, "post image preview generation failed", http.StatusBadGateway)
 			return
 		}
@@ -288,26 +353,4 @@ func (t *thumbnails) servePostImagePreview(w http.ResponseWriter, r *http.Reques
 		w.Header().Set("Content-Type", "image/jpeg")
 		_, _ = w.Write(data)
 	}
-}
-
-func postImagePreviewTranslation(query url.Values) (translationSettings, bool) {
-	translation := defaultTranslationSettings()
-	if query.Has("target") {
-		translation.Target = query.Get("target")
-	}
-	if query.Has("ignored") {
-		translation.Ignored = nil
-		if query.Get("ignored") != "" {
-			translation.Ignored = strings.Split(query.Get("ignored"), ",")
-		}
-	}
-	if !validTranslationLanguage(translation.Target) {
-		return translation, false
-	}
-	for _, code := range translation.Ignored {
-		if !validTranslationLanguage(code) {
-			return translation, false
-		}
-	}
-	return translation, true
 }

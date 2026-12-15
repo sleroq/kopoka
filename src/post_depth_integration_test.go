@@ -71,7 +71,7 @@ func TestInlineXPostDepth(t *testing.T) {
 				t.Fatalf("wrong cached image: %s", media)
 			}
 
-			blocks, err := previews.postTextPreviewBlocks(context.Background(), link)
+			blocks, err := previews.postTextPreviewBlocks(context.Background(), link, translationSettings{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -106,12 +106,12 @@ func assertUncachedPostViews(t *testing.T, results []map[string]any, imageID str
 	var ids []string
 	for _, result := range results {
 		id := result["id"].(string)
-		if (id != inlinePostTextID && !strings.HasPrefix(id, "post-image:")) || strings.HasSuffix(id, ":cached") {
+		if (!isPostTextResult(id) && !strings.HasPrefix(id, "post-image:")) || strings.HasSuffix(id, ":cached") {
 			t.Fatalf("unexpected inline result %q", id)
 		}
 		ids = append(ids, id)
 	}
-	if !slices.Contains(ids, inlinePostTextID) || !slices.Contains(ids, imageID) {
+	if !slices.Contains(ids, inlinePostTextID) || !slices.Contains(ids, inlineTranslatedPostTextID) || !slices.Contains(ids, imageID) {
 		t.Fatalf("missing post views: %v", ids)
 	}
 }

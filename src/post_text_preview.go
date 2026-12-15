@@ -26,9 +26,9 @@ type postTextPreviewWork struct {
 	finished      time.Time
 }
 
-func (t *thumbnails) startPostTextPreview(ctx context.Context, link *url.URL) *postTextPreviewWork {
+func (t *thumbnails) startPostTextPreview(ctx context.Context, link *url.URL, translation translationSettings) *postTextPreviewWork {
 	link = withPostDepth(link, xPostDepth(link))
-	key := postViewID(link)
+	key := postViewID(link) + ":" + translation.key()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for k, work := range t.postTextWork {
@@ -48,7 +48,7 @@ func (t *thumbnails) startPostTextPreview(ctx context.Context, link *url.URL) *p
 		_, queue := startInlineSpan(ctx, "preview.worker_wait")
 		t.workers <- struct{}{}
 		queue.End()
-		blocks, err := t.postTextPreviewBlocks(ctx, link)
+		blocks, err := t.postTextPreviewBlocks(ctx, link, translation)
 		if err == nil {
 			work.thumbnail, work.large, work.width, work.height, err = t.renderMessagePreview(ctx, blocks)
 		}
@@ -65,44 +65,82 @@ func (t *thumbnails) startPostTextPreview(ctx context.Context, link *url.URL) *p
 	return work
 }
 
-func (t *thumbnails) postTextPreview(ctx context.Context, link *url.URL, instant bool) previewPhoto {
-	if instant {
-		return t.postTextPhoto()
+func (t *thumbnails) postTextPreviewURL(link *url.URL, translation translationSettings, width, height int, fallback bool) previewPhoto {
+	address := *t.base
+	address.Path += "/post-text-preview"
+	q := url.Values{
+		"url": {withPostDepth(link, xPostDepth(link)).String()},
+		"v":   {strconv.Itoa(postTextPreviewVersion)},
 	}
-	work := t.startPostTextPreview(ctx, link)
+	if translation.Target != "" {
+		translation.setPreviewParams(q)
+	}
+	if fallback {
+		q.Set("fb", "1")
+	}
+	address.RawQuery = q.Encode()
+	u := address.String()
+	return previewPhoto{photoURL: u + "&size=large", thumbnailURL: u, width: width, height: height}
+}
+
+func (t *thumbnails) postTextPreviewEarly(ctx context.Context, link *url.URL, translation translationSettings, instant bool, earlyPost *fxRichPost, allowEarly bool) previewPhoto {
+	placeholder := t.postTextPhoto(translation.Target != "")
+	if instant {
+		return placeholder
+	}
+	work := t.startPostTextPreview(ctx, link, translation)
 	_, span := startInlineSpan(ctx, "post_text.preview_wait")
 	defer span.End()
 	span.AddLink(trace.Link{SpanContext: work.spanContext})
 	select {
 	case <-work.done:
 		if work.err == nil {
-			address := *t.base
-			address.Path += "/post-text-preview"
-			address.RawQuery = url.Values{
-				"url": {withPostDepth(link, xPostDepth(link)).String()},
-				"v":   {strconv.Itoa(postTextPreviewVersion)},
-			}.Encode()
-			u := address.String()
-			return previewPhoto{photoURL: u + "&size=large", thumbnailURL: u, width: work.width, height: work.height}
+			return t.postTextPreviewURL(link, translation, work.width, work.height, false)
 		}
 		inlineSpanError(span, work.err)
 		log.Printf("generating post text preview for %s: %v", link, work.err)
-	case <-time.After(8 * time.Second):
+		return placeholder
+	default:
+	}
+	if allowEarly {
+		w, h := estimatePostTextDimensions(earlyPost, t.botUsername())
+		return t.postTextPreviewURL(link, translation, w, h, true)
+	}
+	wait := time.NewTimer(8 * time.Second)
+	defer wait.Stop()
+	select {
+	case <-work.done:
+		if work.err == nil {
+			return t.postTextPreviewURL(link, translation, work.width, work.height, false)
+		}
+		inlineSpanError(span, work.err)
+		log.Printf("generating post text preview for %s: %v", link, work.err)
+	case <-ctx.Done():
+		w, h := estimatePostTextDimensions(earlyPost, t.botUsername())
+		return t.postTextPreviewURL(link, translation, w, h, true)
+	case <-wait.C:
 		inlineSpanError(span, context.DeadlineExceeded)
 	}
-	return t.postTextPhoto()
+	return placeholder
 }
 
 func (t *thumbnails) servePostTextPreview(w http.ResponseWriter, r *http.Request) {
 	ctx, span := startInlineRoot(r.Context(), "preview.post_text.http", time.Now())
 	defer span.End()
-	link := inlineLink(r.URL.Query().Get("url"))
-	size := r.URL.Query().Get("size")
+	q := r.URL.Query()
+	link := inlineLink(q.Get("url"))
+	size := q.Get("size")
 	if link == nil || !xLinkHosts[strings.ToLower(link.Host)] || size != "" && size != "large" {
 		http.Error(w, "invalid preview request", http.StatusBadRequest)
 		return
 	}
-	work := t.startPostTextPreview(ctx, link)
+	translation, ok := previewTranslation(q, translationSettings{})
+	if !ok {
+		http.Error(w, "invalid translation settings", http.StatusBadRequest)
+		return
+	}
+
+	work := t.startPostTextPreview(ctx, link, translation)
 	span.AddLink(trace.Link{SpanContext: work.spanContext})
 	select {
 	case <-r.Context().Done():
@@ -111,6 +149,12 @@ func (t *thumbnails) servePostTextPreview(w http.ResponseWriter, r *http.Request
 		if work.err != nil {
 			inlineSpanError(span, work.err)
 			log.Printf("generating post text preview for %s: %v", link, work.err)
+			if q.Get("fb") == "1" {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Content-Type", "image/jpeg")
+				_, _ = w.Write(t.postTextIcons[translation.Target != ""])
+				return
+			}
 			http.Error(w, "post text preview generation failed", http.StatusBadGateway)
 			return
 		}
@@ -139,7 +183,11 @@ func previewPostMedia(post *fxRichPost) []thumbnailMedia {
 	}
 	media := make([]thumbnailMedia, 0, len(items))
 	for _, item := range items {
-		media = append(media, thumbnailMedia{Type: item.Type, URL: item.URL, ThumbnailURL: item.ThumbnailURL})
+		entry := thumbnailMedia{
+			Type: item.Type, URL: item.URL, ThumbnailURL: item.ThumbnailURL,
+			Width: item.Width, Height: item.Height,
+		}
+		media = append(media, entry)
 	}
 	return media
 }
@@ -158,20 +206,23 @@ func (t *thumbnails) postTextMediaBlock(items []thumbnailMedia, carousel bool) (
 			address = item.ThumbnailURL
 		}
 		if address == "" {
-			return previewBlock{Kind: "media", Image: t.postTextIcon, Video: video, Count: count}, nil
+			return previewBlock{Kind: "media", Image: t.postTextIcons[false], Video: video, Count: count}, nil
 		}
 		posters[i] = thumbnailMedia{Type: "photo", URL: address}
+	}
+	if len(posters) == 1 {
+		data, err := t.mediaCache.fetch(t.client, xPreviewPhotoURL(posters[0].URL), 10_000_000)
+		if err != nil {
+			return previewBlock{}, err
+		}
+		return previewBlock{Kind: "media", Image: data, Video: video, Count: count}, nil
 	}
 	source := thumbnailSource{media: posters}
 	media, err := t.downloadSource(source)
 	if err != nil {
 		return previewBlock{}, err
 	}
-	mode := ""
-	if len(posters) > 1 {
-		mode = "1"
-	}
-	img, _, err := t.mergeSource(media, mode)
+	img, _, err := t.mergeSource(media, "1")
 	if err != nil {
 		return previewBlock{}, err
 	}
@@ -182,9 +233,9 @@ func (t *thumbnails) postTextMediaBlock(items []thumbnailMedia, carousel bool) (
 	return previewBlock{Kind: "media", Image: encoded.Bytes(), Video: video, Count: count}, nil
 }
 
-func (t *thumbnails) postTextPreviewBlocks(ctx context.Context, link *url.URL) ([]previewBlock, error) {
+func (t *thumbnails) postTextPreviewBlocks(ctx context.Context, link *url.URL, translation translationSettings) ([]previewBlock, error) {
 	_, span := startInlineSpan(ctx, "post_text.fetch")
-	post, parents, more, err := loadXPostThread(t.client, link)
+	post, parents, more, err := loadXPostThreadCached(t.client, link, t.xPosts, translation)
 	inlineSpanError(span, err)
 	span.End()
 	if err != nil {
@@ -195,8 +246,7 @@ func (t *thumbnails) postTextPreviewBlocks(ctx context.Context, link *url.URL) (
 			return nil, err
 		}
 	}
-	own := previewPostMedia(post)
-	return t.richPostPreviewBlocks(post, parents, more, own)
+	return t.richPostPreviewBlocks(post, parents, more, translation.Target)
 }
 
 func previewReplyThread(parents []*fxRichPost, more bool) []previewBlock {
@@ -213,9 +263,14 @@ func previewReplyThread(parents []*fxRichPost, more bool) []previewBlock {
 	return blocks
 }
 
-func (t *thumbnails) richPostPreviewBlocks(post *fxRichPost, parents []*fxRichPost, more bool, own []thumbnailMedia) ([]previewBlock, error) {
+func (t *thumbnails) richPostPreviewBlocks(post *fxRichPost, parents []*fxRichPost, more bool, target string) ([]previewBlock, error) {
 	polls := limitRichPostText(post, parents)
-	blocks := previewReplyThread(parents, more)
+	var blocks []previewBlock
+	// Gallery clients can hide result titles, and only collapsed replies may be translated.
+	if target != "" {
+		blocks = append(blocks, previewBlock{Kind: "author", Text: "Translate to " + languageName(target)})
+	}
+	blocks = append(blocks, previewReplyThread(parents, more)...)
 	author := post.Author.Name + " on X"
 	if len(parents) > 0 || more {
 		author = post.Author.Name + ":"
@@ -227,7 +282,7 @@ func (t *thumbnails) richPostPreviewBlocks(post *fxRichPost, parents []*fxRichPo
 	if polls[post] != "" {
 		blocks = append(blocks, previewBlock{Kind: "text", Text: polls[post]})
 	}
-	if len(own) > 0 {
+	if own := previewPostMedia(post); len(own) > 0 {
 		media, err := t.postTextMediaBlock(own, true)
 		if err != nil {
 			return nil, err

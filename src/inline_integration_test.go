@@ -14,6 +14,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,7 +83,9 @@ func TestInlineTelegramFlow(t *testing.T) {
 			if count == 2 {
 				cacheChat = "-100123"
 			}
+			var mu sync.Mutex
 			var calls, progress []string
+			var deletes atomic.Int32
 			var uploaded int
 			var answerFailed, albumFailed, editFailed bool
 			var answer []map[string]any
@@ -91,7 +95,9 @@ func TestInlineTelegramFlow(t *testing.T) {
 			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == "/user/status/1":
+					mu.Lock()
 					calls = append(calls, "fetch")
+					mu.Unlock()
 					photos := make([]map[string]string, count)
 					for i := range photos {
 						photos[i] = map[string]string{"url": server.URL + "/image"}
@@ -112,15 +118,19 @@ func TestInlineTelegramFlow(t *testing.T) {
 					if r.FormValue("chat_id") != cacheChat {
 						t.Errorf("chat id = %q", r.FormValue("chat_id"))
 					}
+					mu.Lock()
 					calls = append(calls, "send")
-					photo := []map[string]string{{"file_id": "small"}, {"file_id": fmt.Sprintf("large%d", (len(calls)-1)/2)}}
-					result := map[string]any{"message_id": len(calls), "photo": photo}
+					n := len(calls)
+					mu.Unlock()
+					photo := []map[string]string{{"file_id": "small"}, {"file_id": fmt.Sprintf("large%d", (n-1)/2)}}
+					result := map[string]any{"message_id": n, "photo": photo}
 					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
 				case strings.HasSuffix(r.URL.Path, "/sendMediaGroup"):
 					_ = r.ParseForm()
 					if r.FormValue("chat_id") != cacheChat {
 						t.Errorf("chat id = %q", r.FormValue("chat_id"))
 					}
+					mu.Lock()
 					var media []map[string]any
 					if err := json.Unmarshal([]byte(r.FormValue("media")), &media); err != nil || len(media) != min(10, count-uploaded) {
 						t.Errorf("album payload: %v (%v)", media, err)
@@ -128,6 +138,7 @@ func TestInlineTelegramFlow(t *testing.T) {
 					calls = append(calls, fmt.Sprintf("album%d", len(media)))
 					if count == 12 && uploaded == 10 && !albumFailed {
 						albumFailed = true
+						mu.Unlock()
 						http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 						return
 					}
@@ -137,13 +148,17 @@ func TestInlineTelegramFlow(t *testing.T) {
 						photo := []map[string]string{{"file_id": fmt.Sprintf("large%d", uploaded)}}
 						messages = append(messages, map[string]any{"message_id": uploaded, "photo": photo})
 					}
+					mu.Unlock()
 					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": messages})
 				case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/deleteMessages"):
 					_ = r.ParseForm()
 					if count == 2 && r.FormValue("message_ids") != `[1,2]` {
 						t.Errorf("deleted album: %v", r.Form)
 					}
-					calls = append(calls, "delete")
+					if count == 12 && r.FormValue("message_ids") != `[1,2,3,4,5,6,7,8,9,10,11,12]` {
+						t.Errorf("deleted batched albums: %v", r.Form)
+					}
+					deletes.Add(1)
 					if r.FormValue("chat_id") != cacheChat {
 						t.Errorf("delete chat id = %q", r.FormValue("chat_id"))
 					}
@@ -159,24 +174,31 @@ func TestInlineTelegramFlow(t *testing.T) {
 					if err := json.Unmarshal([]byte(r.FormValue("reply_markup")), &markup); err != nil || len(markup.Keyboard) != 1 || len(markup.Keyboard[0]) != 1 || markup.Keyboard[0][0].Disabled == nil || r.FormValue("inline_message_id") != "inline" {
 						t.Errorf("invalid progress markup: %v (%v)", r.Form, err)
 					} else {
+						mu.Lock()
 						progress = append(progress, markup.Keyboard[0][0].Text)
+						mu.Unlock()
 					}
 					_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 				case strings.HasSuffix(r.URL.Path, "/editMessageMedia"), strings.HasSuffix(r.URL.Path, "/editMessageText"):
 					_ = r.ParseForm()
+					mu.Lock()
 					edit = r.Form
 					calls = append(calls, strings.TrimPrefix(r.URL.Path, "/bottoken/"))
 					if count == 12 && !editFailed {
 						editFailed = true
+						mu.Unlock()
 						http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 						return
 					}
+					mu.Unlock()
 					_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 				case strings.HasSuffix(r.URL.Path, "/answerInlineQuery"):
 					_ = r.ParseForm()
+					mu.Lock()
 					calls = append(calls, "answer")
 					if count == 12 && !answerFailed {
 						answerFailed = true
+						mu.Unlock()
 						http.Error(w, "temporarily unavailable", http.StatusBadGateway)
 						return
 					}
@@ -186,6 +208,7 @@ func TestInlineTelegramFlow(t *testing.T) {
 					if err := json.Unmarshal([]byte(r.FormValue("results")), &answer); err != nil {
 						t.Error(err)
 					}
+					mu.Unlock()
 					_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 				default:
 					t.Errorf("unexpected request %s", r.URL.Path)
@@ -219,7 +242,7 @@ func TestInlineTelegramFlow(t *testing.T) {
 			if count == 12 {
 				answerCalls = "answer,answer"
 			}
-			if strings.Join(calls, ",") != answerCalls || len(answer) != 6 || answer[1]["id"] != "post-image:light:1" || answer[2]["id"] != "post-image:dark:1" || answer[3]["id"] != "post-image:light-bars:1" || answer[4]["id"] != "post-image:dark-bars:1" || answer[5]["id"] != "post:text" {
+			if strings.Join(calls, ",") != answerCalls || len(answer) != 7 || answer[1]["id"] != "post-image:light:1" || answer[2]["id"] != "post-image:dark:1" || answer[3]["id"] != "post-image:light-bars:1" || answer[4]["id"] != "post-image:dark-bars:1" || answer[5]["id"] != "post:text" || answer[6]["id"] != inlineTranslatedPostTextID {
 				t.Fatalf("calls: %v, answer: %#v", calls, answer)
 			}
 			checkInlineAnswer(t, answer[0])
@@ -227,21 +250,29 @@ func TestInlineTelegramFlow(t *testing.T) {
 				From: &tgbotapi.User{ID: 1}, ResultID: inlineResultID, InlineMessageID: "inline", Query: query.Query,
 			}
 			handleChosenInlineResult(time.Now(), bot, nil, db, chosen, cacheChat, queue, nil)
-			expected := "answer,fetch,send,delete,editMessageMedia"
+			flushCacheDeletes(bot)
+			expected := "answer,fetch,send,editMessageMedia"
 			switch count {
 			case 2:
-				expected = "answer,fetch,album2,delete,editMessageText"
+				expected = "answer,fetch,album2,editMessageText"
 			case 12:
-				expected = "answer,answer,fetch,album10,delete,album2,album2,delete,editMessageText,editMessageText"
+				expected = "answer,answer,fetch,album10,album2,album2,editMessageText,editMessageText"
 			}
-			if count <= 5 && len(progress) != 0 {
-				t.Fatalf("unexpected progress: %v", progress)
+			if deletes.Load() != 1 {
+				t.Fatalf("batched async deletes = %d, want 1", deletes.Load())
 			}
-			if count == 12 && (!slices.Contains(progress, "Still working…") || !slices.Contains(progress, "Uploading ████████ 12/12")) {
-				t.Fatalf("missing progress: %v", progress)
+			mu.Lock()
+			gotCalls := strings.Join(calls, ",")
+			gotProgress := append([]string(nil), progress...)
+			mu.Unlock()
+			if count <= 5 && len(gotProgress) != 0 {
+				t.Fatalf("unexpected progress: %v", gotProgress)
 			}
-			if strings.Join(calls, ",") != expected {
-				t.Fatalf("calls: %v", calls)
+			if count == 12 && (!slices.Contains(gotProgress, "Still working…") || !slices.Contains(gotProgress, "Uploading ████████ 12/12")) {
+				t.Fatalf("missing progress: %v", gotProgress)
+			}
+			if gotCalls != expected {
+				t.Fatalf("calls: %v", gotCalls)
 			}
 			if edit.Get("inline_message_id") != "inline" || edit.Get("reply_markup") != `{"inline_keyboard":[]}` {
 				t.Fatalf("edit: %v", edit)
@@ -260,7 +291,7 @@ func checkCachedInlineFlow(t *testing.T, bot *tgbotapi.BotAPI, db *sql.DB, query
 	// The same status under another host and user resolves to the cached artwork.
 	query.Query = "https://vxtwitter.com/another/status/1?ref=2"
 	handleInlineQuery(time.Now(), bot, db, query, testPreviews(t, db, bot))
-	if len(*answer) != 4 || (*answer)[1]["id"] != "post-image:light-bars:1" || (*answer)[2]["id"] != "post-image:dark-bars:1" || (*answer)[3]["id"] != "post:text" {
+	if len(*answer) != 5 || (*answer)[1]["id"] != "post-image:light-bars:1" || (*answer)[2]["id"] != "post-image:dark-bars:1" || (*answer)[3]["id"] != "post:text" || (*answer)[4]["id"] != inlineTranslatedPostTextID {
 		t.Fatalf("cached results: %#v", *answer)
 	}
 	cached := (*answer)[0]
@@ -702,6 +733,7 @@ func TestInlineRetryTelegram(t *testing.T) {
 				}
 			}
 			<-done
+			flushCacheDeletes(bot)
 			if failUpload {
 				if sends != 1 || failures != 1 || edits != 0 {
 					t.Fatalf("sends=%d failures=%d edits=%d", sends, failures, edits)
@@ -749,6 +781,7 @@ func TestInlineMultipartRetry(t *testing.T) {
 	}
 	photo := tgbotapi.NewInputMediaPhoto(tgbotapi.FileBytes{Name: "photo.jpg", Bytes: []byte("image bytes")})
 	_, id, err := cacheInlineMedia(bot, "@cache", photo)
+	flushCacheDeletes(bot)
 	if err != nil || id != "photo" || sends != 3 {
 		t.Fatalf("id=%q sends=%d err=%v", id, sends, err)
 	}
@@ -1206,7 +1239,7 @@ func TestXVideoChatAndInline(t *testing.T) {
 			}
 			inlineQuery := &tgbotapi.InlineQuery{ID: "q", From: &tgbotapi.User{ID: 1}, Query: link}
 			handleInlineQuery(time.Now(), bot, db, inlineQuery, testPreviews(t, db, bot))
-			if len(answer) != 4 || answer[1]["id"] != "post-image:light-bars:1" || answer[2]["id"] != "post-image:dark-bars:1" || answer[3]["id"] != "post:text" || answer[0]["type"] != "photo" || answer[0]["photo_url"] != "https://preview.example.com/thumbnail-placeholder-x.jpg" {
+			if len(answer) != 5 || answer[1]["id"] != "post-image:light-bars:1" || answer[2]["id"] != "post-image:dark-bars:1" || answer[3]["id"] != "post:text" || answer[4]["id"] != inlineTranslatedPostTextID || answer[0]["type"] != "photo" || answer[0]["photo_url"] != "https://preview.example.com/thumbnail-placeholder-x.jpg" {
 				t.Fatalf("cached: %#v", answer)
 			}
 			rich := answer[0]["input_message_content"].(map[string]any)["rich_message"].(map[string]any)
@@ -1325,6 +1358,7 @@ func TestInlineVideoURLRetryAnimation(t *testing.T) {
 	if err := editInlineArtwork(context.Background(), bot, nil, db, chosen, "@cache", nil, nil); err != nil {
 		t.Fatal(err)
 	}
+	flushCacheDeletes(bot)
 
 	if sends != 2 || downloads != 1 || deletions != 1 {
 		t.Fatalf("sends=%d downloads=%d deletions=%d", sends, downloads, deletions)

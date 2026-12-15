@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -18,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +49,7 @@ type thumbnailWork struct {
 	barsDone      chan struct{}
 	bars          thumbnailVariant
 	forced        thumbnailVariant
+	source        thumbnailSource
 	photoCount    int
 	moving        bool
 	sourceOK      bool
@@ -82,7 +83,7 @@ type thumbnails struct {
 	cacheChat         string
 	placeholders      map[bool][]byte
 	postImages        map[string][]byte
-	postTextIcon      []byte
+	postTextIcons     map[bool][]byte
 	mergedPlaceholder []byte
 	barsPlaceholder   []byte
 	client            *http.Client
@@ -92,7 +93,11 @@ type thumbnails struct {
 	work              map[string]*thumbnailWork
 	postImageWork     map[string]*postImagePreviewWork
 	postTextWork      map[string]*postTextPreviewWork
+	xPosts            *xPostCache
+	mediaCache        *mediaByteCache
 	workers           chan struct{}
+	cacheWorkers      chan struct{}
+	warmWorkers       chan struct{}
 }
 
 func startThumbnails(app *pixiv.AppPixivAPI, bot *tgbotapi.BotAPI, db *sql.DB, cacheChat string) (*thumbnails, error) {
@@ -194,13 +199,18 @@ func newThumbnails(baseURL string, app *pixiv.AppPixivAPI, bot *tgbotapi.BotAPI,
 	if err != nil {
 		return nil, err
 	}
-	postTextIcon, err := renderPostTextIcon()
-	if err != nil {
-		return nil, err
+	postTextIcons := make(map[bool][]byte, 2)
+	for _, translated := range []bool{false, true} {
+		postTextIcons[translated], err = renderPostTextIcon(bold, translated)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &thumbnails{
-		base: base, app: app, bot: bot, db: db, cacheChat: cacheChat, placeholders: placeholders, postImages: postImages, postTextIcon: postTextIcon, mergedPlaceholder: mergedPlaceholder.Bytes(), barsPlaceholder: barsPlaceholder.Bytes(), client: &http.Client{Timeout: 15 * time.Second},
-		work: make(map[string]*thumbnailWork), postImageWork: make(map[string]*postImagePreviewWork), postTextWork: make(map[string]*postTextPreviewWork), themePreviews: make(map[string]themePreviewImages), workers: make(chan struct{}, 6),
+		base: base, app: app, bot: bot, db: db, cacheChat: cacheChat, placeholders: placeholders, postImages: postImages, postTextIcons: postTextIcons, mergedPlaceholder: mergedPlaceholder.Bytes(), barsPlaceholder: barsPlaceholder.Bytes(), client: &http.Client{Timeout: 15 * time.Second},
+		work: make(map[string]*thumbnailWork), postImageWork: make(map[string]*postImagePreviewWork), postTextWork: make(map[string]*postTextPreviewWork), themePreviews: make(map[string]themePreviewImages),
+		xPosts: newXPostCache(), mediaCache: newMediaByteCache(),
+		workers: make(chan struct{}, max(8, runtime.GOMAXPROCS(0))), cacheWorkers: make(chan struct{}, 2), warmWorkers: make(chan struct{}, 2),
 	}, nil
 }
 
@@ -244,6 +254,13 @@ func (t *thumbnails) savedPhoto(ctx context.Context, a artwork) previewPhoto {
 var errNoXMedia = errors.New("FxTwitter post has no media")
 var errMergedPhotoDimensions = errors.New("merged photo dimensions exceed Telegram limits")
 
+func (t *thumbnails) botUsername() string {
+	if t.bot != nil {
+		return t.bot.Self.UserName
+	}
+	return ""
+}
+
 func (t *thumbnails) newPhoto(ctx context.Context, link *url.URL, instant bool) (previewPhoto, bool) {
 	ctx, span := startInlineSpan(ctx, "thumbnail.newPhoto")
 	defer span.End()
@@ -259,16 +276,57 @@ func (t *thumbnails) newPhoto(ctx context.Context, link *url.URL, instant bool) 
 				return previewPhoto{}, false
 			}
 			if work.err == nil {
-				return t.urlPhoto(ctx, link, 0, work.width, work.height), true
+				return t.urlPhoto(ctx, link, 0, work.width, work.height, false), true
 			}
-		case <-time.After(8 * time.Second):
+			return t.placeholder(link.Host == "pixiv.net" || link.Host == "www.pixiv.net"), true
+		default:
+		}
+
+		wait := time.NewTimer(8 * time.Second)
+		defer wait.Stop()
+		select {
+		case <-work.sourceDone:
+			if errors.Is(work.sourceErr, errNoXMedia) {
+				return previewPhoto{}, false
+			}
+			if work.sourceOK && work.source.hasDimensions() {
+				select {
+				case <-work.done:
+					if work.err == nil {
+						return t.urlPhoto(ctx, link, 0, work.width, work.height, false), true
+					}
+				default:
+					w, h := estimateThumbnailDimensions(work.source, "", t.botUsername())
+					return t.urlPhoto(ctx, link, 0, w, h, true), true
+				}
+			}
+		case <-ctx.Done():
+			return t.placeholder(link.Host == "pixiv.net" || link.Host == "www.pixiv.net"), true
+		case <-wait.C:
+			return t.placeholder(link.Host == "pixiv.net" || link.Host == "www.pixiv.net"), true
+		}
+
+		select {
+		case <-work.done:
+			if errors.Is(work.err, errNoXMedia) {
+				return previewPhoto{}, false
+			}
+			if work.err == nil {
+				return t.urlPhoto(ctx, link, 0, work.width, work.height, false), true
+			}
+		case <-ctx.Done():
+			if work.sourceOK {
+				w, h := estimateThumbnailDimensions(work.source, "", t.botUsername())
+				return t.urlPhoto(ctx, link, 0, w, h, true), true
+			}
+		case <-wait.C:
 		}
 	}
 	return t.placeholder(link.Host == "pixiv.net" || link.Host == "www.pixiv.net"), true
 }
 
-func (t *thumbnails) urlPhoto(ctx context.Context, link *url.URL, count, width, height int) previewPhoto {
-	thumbnail := t.url(ctx, link, count)
+func (t *thumbnails) urlPhoto(ctx context.Context, link *url.URL, count, width, height int, fallback bool) previewPhoto {
+	thumbnail := t.urlWithOptions(ctx, link, count, fallback)
 	return previewPhoto{
 		photoURL: thumbnail + "&size=large", thumbnailURL: thumbnail,
 		width: width, height: height,
@@ -301,14 +359,17 @@ func (t *thumbnails) mergedPhotoVariant(ctx context.Context, link *url.URL, inst
 		return previewPhoto{}, false
 	}
 
+	isX := xLinkHosts[strings.ToLower(link.Host)]
 	var work *thumbnailWork
-	if !bars && xLinkHosts[strings.ToLower(link.Host)] {
+	if !bars && isX {
 		work = t.warmup(ctx, link, 0)
 		select {
 		case <-work.sourceDone:
 			if !work.sourceOK || work.moving || work.photoCount < 2 {
 				return previewPhoto{}, false
 			}
+		case <-ctx.Done():
+			return previewPhoto{}, false
 		case <-time.After(8 * time.Second):
 			return previewPhoto{}, false
 		}
@@ -319,11 +380,7 @@ func (t *thumbnails) mergedPhotoVariant(ctx context.Context, link *url.URL, inst
 		t.mu.Unlock()
 		if work != nil {
 			select {
-			case <-work.done:
-				if work.sourceOK && work.photoCount < 2 {
-					return previewPhoto{}, false
-				}
-			case <-work.forcedDone:
+			case <-work.sourceDone:
 				if work.sourceOK && work.photoCount < 2 {
 					return previewPhoto{}, false
 				}
@@ -333,9 +390,52 @@ func (t *thumbnails) mergedPhotoVariant(ctx context.Context, link *url.URL, inst
 		return t.mergedPlaceholderPhoto(bars), true
 	}
 	work = t.warmup(ctx, link, 0)
+	wait := time.NewTimer(8 * time.Second)
+	defer wait.Stop()
+	select {
+	case <-work.sourceDone:
+		if !work.sourceOK || work.photoCount < 2 || (!bars && isX && work.moving) {
+			return previewPhoto{}, false
+		}
+	case <-ctx.Done():
+		return previewPhoto{}, false
+	case <-wait.C:
+		return previewPhoto{}, false
+	}
 	done, variant, mode := work.forcedDone, &work.forced, "1"
 	if bars {
 		done, variant, mode = work.barsDone, &work.bars, "bars"
+	}
+	mergedURL := func(w, h int, fallback bool) previewPhoto {
+		address := *t.base
+		address.Path += "/thumbnail"
+		q := url.Values{
+			"url": {link.String()}, "v": {strconv.Itoa(thumbnailRenderVersion)}, "merge": {mode},
+		}
+		if fallback {
+			q.Set("fb", "1")
+		}
+		address.RawQuery = q.Encode()
+		u := address.String()
+		return previewPhoto{photoURL: u + "&size=large", thumbnailURL: u, width: w, height: h}
+	}
+	select {
+	case <-done:
+		if errors.Is(variant.err, errNoXMedia) || errors.Is(variant.err, errMergedPhotoDimensions) {
+			return previewPhoto{}, false
+		}
+		if variant.err == nil {
+			return mergedURL(variant.width, variant.height, false), true
+		}
+		return previewPhoto{}, false
+	default:
+	}
+	if mw, mh, ok := mergedSourceDimensions(work.source.media, bars); ok {
+		if !mergedDimensionsValid(mw, mh) {
+			return previewPhoto{}, false
+		}
+		w, h := estimateThumbnailDimensions(work.source, mode, t.botUsername())
+		return mergedURL(w, h, true), true
 	}
 	select {
 	case <-done:
@@ -343,29 +443,26 @@ func (t *thumbnails) mergedPhotoVariant(ctx context.Context, link *url.URL, inst
 			return previewPhoto{}, false
 		}
 		if variant.err == nil {
-			address := *t.base
-			address.Path += "/thumbnail"
-			address.RawQuery = url.Values{
-				"url": {link.String()}, "v": {strconv.Itoa(thumbnailRenderVersion)}, "merge": {mode},
-			}.Encode()
-			u := address.String()
-			return previewPhoto{
-				photoURL: u + "&size=large", thumbnailURL: u,
-				width: variant.width, height: variant.height,
-			}, true
+			return mergedURL(variant.width, variant.height, false), true
 		}
-	case <-time.After(8 * time.Second):
+	case <-ctx.Done():
+		w, h := estimateThumbnailDimensions(work.source, mode, t.botUsername())
+		return mergedURL(w, h, true), true
+	case <-wait.C:
 	}
 	return previewPhoto{}, false
 }
 
-func (t *thumbnails) postTextPhoto() previewPhoto {
+func (t *thumbnails) postTextPhoto(translated bool) previewPhoto {
 	address := *t.base
 	address.Path += "/post-text-placeholder.jpg"
+	if translated {
+		address.RawQuery = "translated=1"
+	}
 	return previewPhoto{photoURL: address.String(), thumbnailURL: address.String(), width: 384, height: 384}
 }
 
-func renderPostTextIcon() ([]byte, error) {
+func renderPostTextIcon(bold *opentype.Font, translated bool) ([]byte, error) {
 	canvas := image.NewRGBA(image.Rect(0, 0, 384, 384))
 	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.NRGBA{20, 22, 27, 255}), image.Point{}, draw.Src)
 	border := color.NRGBA{84, 96, 110, 255}
@@ -389,6 +486,17 @@ func renderPostTextIcon() ([]byte, error) {
 	for i, right := range []int{257, 270, 221} {
 		y := 232 + i*23
 		rounded(canvas, image.Rect(118, y, right, y+9), 4, muted)
+	}
+	if translated {
+		face, err := opentype.NewFace(bold, &opentype.FaceOptions{Size: 34, DPI: 72, Hinting: font.HintingFull})
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = face.Close() }()
+		rounded(canvas, image.Rect(81, 213, 303, 310), 14, accent)
+		drawer := font.Drawer{Dst: canvas, Src: image.White, Face: face}
+		drawer.Dot = fixed.P((384-drawer.MeasureString("Translate").Ceil())/2, 274)
+		drawer.DrawString("Translate")
 	}
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, canvas, &jpeg.Options{Quality: 90}); err != nil {
@@ -447,11 +555,18 @@ func (t *thumbnails) placeholderURL(pixiv bool) string {
 }
 
 func (t *thumbnails) url(ctx context.Context, link *url.URL, count int) string {
+	return t.urlWithOptions(ctx, link, count, false)
+}
+
+func (t *thumbnails) urlWithOptions(ctx context.Context, link *url.URL, count int, fallback bool) string {
 	result := *t.base
 	result.Path += "/thumbnail"
 	q := url.Values{"url": {link.String()}, "v": {strconv.Itoa(thumbnailRenderVersion)}}
 	if count > 0 {
 		q.Set("count", strconv.Itoa(count))
+	}
+	if fallback {
+		q.Set("fb", "1")
 	}
 	result.RawQuery = q.Encode()
 	work := t.start(ctx, link)
@@ -521,6 +636,7 @@ func (t *thumbnails) generateWork(ctx context.Context, span trace.Span, link *ur
 	source, err := t.source(link)
 	inlineSpanError(fetch, err)
 	fetch.End()
+	w.source = source
 	w.hasContext = source.hasContext
 	w.sourceOK = err == nil
 	w.sourceErr = err
@@ -529,6 +645,18 @@ func (t *thumbnails) generateWork(ctx context.Context, span trace.Span, link *ur
 		w.moving = w.moving || item.moving()
 	}
 	close(w.sourceDone)
+
+	isX := xLinkHosts[strings.ToLower(link.Host)]
+	needForced := err == nil && len(source.media) >= 2 && (!isX || !w.moving)
+	needBars := err == nil && len(source.media) >= 2
+	if !needForced {
+		w.forced.err = err
+		close(w.forcedDone)
+	}
+	if !needBars {
+		w.bars.err = err
+		close(w.barsDone)
+	}
 
 	var media []any
 	if err == nil {
@@ -540,12 +668,17 @@ func (t *thumbnails) generateWork(ctx context.Context, span trace.Span, link *ur
 
 	sourceErr := err
 	for _, item := range []struct {
+		needed  bool
 		done    chan struct{}
 		variant *thumbnailVariant
 		mode    string
 	}{
-		{w.forcedDone, &w.forced, "1"}, {w.barsDone, &w.bars, "bars"},
+		{needForced, w.forcedDone, &w.forced, "1"},
+		{needBars, w.barsDone, &w.bars, "bars"},
 	} {
+		if !item.needed {
+			continue
+		}
 		if sourceErr != nil {
 			item.variant.err = sourceErr
 			close(item.done)
@@ -555,26 +688,18 @@ func (t *thumbnails) generateWork(ctx context.Context, span trace.Span, link *ur
 		go func() {
 			defer close(item.done)
 			defer render.End()
-			item.variant.data, item.variant.large, _, item.variant.err = t.render(renderCtx, source, media, item.mode)
-			if item.variant.err == nil {
-				var config image.Config
-				config, item.variant.err = jpeg.DecodeConfig(bytes.NewReader(item.variant.large))
-				item.variant.width, item.variant.height = config.Width, config.Height
-			}
+			small, large, width, height, _, renderErr := t.renderWithDimensions(renderCtx, source, media, item.mode)
+			item.variant.data, item.variant.large = small, large
+			item.variant.width, item.variant.height, item.variant.err = width, height, renderErr
 			inlineSpanError(render, item.variant.err)
 		}()
 	}
 
 	if err == nil {
 		renderCtx, render := startInlineSpan(ctx, "thumbnail.render", attribute.String("variant", "default"))
-		w.data, w.large, w.actual, err = t.render(renderCtx, source, media, "")
+		w.data, w.large, w.width, w.height, w.actual, err = t.renderWithDimensions(renderCtx, source, media, "")
 		inlineSpanError(render, err)
 		render.End()
-	}
-	if err == nil {
-		var config image.Config
-		config, err = jpeg.DecodeConfig(bytes.NewReader(w.large))
-		w.width, w.height = config.Width, config.Height
 	}
 
 	t.mu.Lock()
@@ -610,8 +735,8 @@ func (t *thumbnails) cacheWork(ctx context.Context, link *url.URL, count int, wo
 			}
 			return
 		}
-		_, queue := startInlineSpan(ctx, "thumbnail.worker_wait")
-		t.workers <- struct{}{}
+		_, queue := startInlineSpan(ctx, "thumbnail.cache_worker_wait")
+		t.cacheWorkers <- struct{}{}
 		queue.End()
 		if t.cached(link, count) == "" {
 			_, upload := startInlineSpan(ctx, "thumbnail.cache_upload")
@@ -625,7 +750,7 @@ func (t *thumbnails) cacheWork(ctx context.Context, link *url.URL, count int, wo
 				t.mu.Unlock()
 			}
 		}
-		<-t.workers
+		<-t.cacheWorkers
 	}()
 }
 
@@ -659,7 +784,7 @@ func (t *thumbnails) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/thumbnail-placeholder-pixiv.jpg"):
 		placeholder = t.placeholders[true]
 	case strings.HasSuffix(r.URL.Path, "/post-text-placeholder.jpg"):
-		placeholder = t.postTextIcon
+		placeholder = t.postTextIcons[r.URL.Query().Get("translated") == "1"]
 	case strings.HasSuffix(r.URL.Path, "/post-image-placeholder-light.jpg"):
 		placeholder = t.postImages["light"]
 	case strings.HasSuffix(r.URL.Path, "/post-image-placeholder-dark.jpg"):
@@ -738,6 +863,19 @@ func (t *thumbnails) serveThumbnail(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			log.Printf("generating thumbnail for %s: %v", link, err)
+			if r.URL.Query().Get("fb") == "1" {
+				fallback := t.placeholders[link.Host == "pixiv.net" || link.Host == "www.pixiv.net"]
+				switch r.URL.Query().Get("merge") {
+				case "1":
+					fallback = t.mergedPlaceholder
+				case "bars":
+					fallback = t.barsPlaceholder
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Content-Type", "image/jpeg")
+				_, _ = w.Write(fallback)
+				return
+			}
 			http.Error(w, "thumbnail generation failed", http.StatusBadGateway)
 			return
 		}
@@ -750,6 +888,8 @@ type thumbnailMedia struct {
 	Type         string `json:"type"`
 	URL          string `json:"url"`
 	ThumbnailURL string `json:"thumbnail_url"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
 }
 
 func (media thumbnailMedia) moving() bool {
@@ -762,6 +902,7 @@ type thumbnailSource struct {
 	media      []thumbnailMedia
 	pixivPages bool
 	hasContext bool
+	post       *fxRichPost
 }
 
 func (t *thumbnails) source(link *url.URL) (thumbnailSource, error) {
@@ -818,78 +959,24 @@ func (t *thumbnails) pixivSource(link *url.URL) (thumbnailSource, error) {
 	if preview == "" {
 		return thumbnailSource{}, fmt.Errorf("missing Pixiv preview")
 	}
-	source.media = []thumbnailMedia{{URL: preview}}
+	source.media = []thumbnailMedia{{URL: preview, Width: illust.Width, Height: illust.Height}}
 	return source, nil
 }
 
 func (t *thumbnails) xSource(link *url.URL) (thumbnailSource, error) {
-	api := url.URL{Scheme: "https", Host: "api.fxtwitter.com", Path: xPostLink(link).Path}
-	res, err := t.client.Get(api.String())
+	post, err := t.xPosts.fetch(t.client, xPostLink(link), "")
 	if err != nil {
 		return thumbnailSource{}, err
 	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode == http.StatusNotFound {
-		return thumbnailSource{}, errXPostNotFound
-	}
-	if res.StatusCode != http.StatusOK {
-		return thumbnailSource{}, fmt.Errorf("FxTwitter HTTP %s", res.Status)
-	}
-
-	type fxMedia struct {
-		All    []thumbnailMedia `json:"all"`
-		Photos []thumbnailMedia `json:"photos"`
-		Videos []thumbnailMedia `json:"videos"`
-	}
-	var response struct {
-		Code  int `json:"code"`
-		Tweet *struct {
-			Media            fxMedia `json:"media"`
-			ReplyingToStatus string  `json:"replying_to_status"`
-			Author           struct {
-				Name string `json:"name"`
-			} `json:"author"`
-			Quote *struct {
-				Media fxMedia `json:"media"`
-			} `json:"quote"`
-		} `json:"tweet"`
-	}
-	if err := json.NewDecoder(res.Body).Decode(&response); err != nil {
-		return thumbnailSource{}, err
-	}
-	if response.Code == http.StatusNotFound {
-		return thumbnailSource{}, errXPostNotFound
-	}
-	if response.Code != http.StatusOK || response.Tweet == nil {
-		return thumbnailSource{}, fmt.Errorf("FxTwitter API error %d", response.Code)
-	}
 
 	source := thumbnailSource{
-		author:     response.Tweet.Author.Name,
-		hasContext: response.Tweet.ReplyingToStatus != "" || response.Tweet.Quote != nil,
+		author:     post.Author.Name,
+		hasContext: post.ReplyingToStatus != "" || post.Quote != nil,
+		post:       post,
 	}
-	var quote fxMedia
-	if response.Tweet.Quote != nil {
-		quote = response.Tweet.Quote.Media
-	}
-	for _, videos := range [][]thumbnailMedia{response.Tweet.Media.Videos, quote.Videos} {
-		for i := range videos {
-			if videos[i].Type == "" {
-				videos[i].Type = "video"
-			}
-		}
-	}
-	items := response.Tweet.Media.All
-	if len(items) == 0 {
-		items = append(items, response.Tweet.Media.Photos...)
-		items = append(items, response.Tweet.Media.Videos...)
-	}
-	if len(items) == 0 {
-		items = quote.All
-		if len(items) == 0 {
-			items = append(items, quote.Photos...)
-			items = append(items, quote.Videos...)
-		}
+	items := previewPostMedia(post)
+	if len(items) == 0 && post.Quote != nil {
+		items = previewPostMedia(post.Quote)
 	}
 	if len(items) == 0 {
 		return source, errNoXMedia
@@ -940,21 +1027,29 @@ func (t *thumbnails) downloadSource(source thumbnailSource) ([]any, error) {
 func (t *thumbnails) downloadSourceItem(source thumbnailSource, i int) (any, error) {
 	item := source.media[i]
 	if item.moving() {
-		if i > 0 {
-			return tgbotapi.NewInputMediaVideo(tgbotapi.FileURL(item.ThumbnailURL)), nil
+		if item.ThumbnailURL == "" {
+			return tgbotapi.NewInputMediaVideo(tgbotapi.FileURL("")), nil
 		}
-		file, err := downloadArtFile(t.client, tgbotapi.FileURL(item.ThumbnailURL))
+		data, err := t.mediaCache.fetch(t.client, xPreviewPhotoURL(item.ThumbnailURL), 0)
 		if err != nil {
 			return nil, err
 		}
-		return tgbotapi.NewInputMediaVideo(file), nil
+		return tgbotapi.NewInputMediaVideo(tgbotapi.FileBytes{Name: "poster.jpg", Bytes: data}), nil
 	}
 	var file tgbotapi.FileBytes
 	var err error
 	if source.pixivPages {
 		file, err = downloadPixivPhoto(t.client, item.ThumbnailURL, item.URL)
 	} else {
-		file, err = downloadArtFile(t.client, tgbotapi.FileURL(xPhotoURL(item.URL)))
+		fetchURL := xPreviewPhotoURL(item.URL)
+		if len(source.media) > 1 {
+			fetchURL = xPhotoURL(item.URL)
+		}
+		var data []byte
+		data, err = t.mediaCache.fetch(t.client, fetchURL, 0)
+		if err == nil {
+			file = tgbotapi.FileBytes{Name: "photo.jpg", Bytes: data}
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -993,36 +1088,53 @@ func (t *thumbnails) generate(link *url.URL) ([]byte, []byte, int, error) {
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	return t.render(context.Background(), source, media, "")
+	small, large, _, _, actual, err := t.renderWithDimensions(context.Background(), source, media, "")
+	return small, large, actual, err
 }
 
-func (t *thumbnails) render(ctx context.Context, source thumbnailSource, media []any, mode string) ([]byte, []byte, int, error) {
-	img, actual, err := t.mergeSource(media, mode)
-	if err != nil {
-		return nil, nil, 0, err
+func (t *thumbnails) renderWithDimensions(ctx context.Context, source thumbnailSource, media []any, mode string) ([]byte, []byte, int, int, int, error) {
+	var imageBytes []byte
+	actual := len(media)
+	if mode == "" && len(media) == 1 {
+		if fb, ok := mediaBase(media[0]).Media.(tgbotapi.FileBytes); ok {
+			if cfg, _, err := image.DecodeConfig(bytes.NewReader(fb.Bytes)); err == nil && cfg.Width > 0 && cfg.Height > 0 && max(cfg.Width, cfg.Height) <= 20*min(cfg.Width, cfg.Height) {
+				imageBytes = fb.Bytes
+			}
+		}
+	}
+	if imageBytes == nil {
+		img, count, err := t.mergeSource(media, mode)
+		if err != nil {
+			return nil, nil, 0, 0, 0, err
+		}
+		actual = count
+
+		b := img.Bounds()
+		if mode != "" && (b.Dx()+b.Dy() > 10000 || b.Dx() > 20*b.Dy() || b.Dy() > 20*b.Dx()) {
+			return nil, nil, 0, 0, 0, errMergedPhotoDimensions
+		}
+		longest := max(b.Dx(), b.Dy())
+		if min(b.Dx(), b.Dy()) <= 0 {
+			return nil, nil, 0, 0, 0, fmt.Errorf("empty preview image")
+		}
+
+		size := min(768, max(384, longest))
+		width := max(1, int(math.Round(float64(b.Dx())*float64(size)/float64(longest))))
+		height := max(1, int(math.Round(float64(b.Dy())*float64(size)/float64(longest))))
+		canvasWidth := max(width, (height+19)/20)
+		canvasHeight := max(height, (width+19)/20)
+		canvas := image.NewRGBA(image.Rect(0, 0, canvasWidth, canvasHeight))
+		draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+		x, y := (canvasWidth-width)/2, (canvasHeight-height)/2
+		draw.BiLinear.Scale(canvas, image.Rect(x, y, x+width, y+height), img, b, draw.Over, nil)
+
+		var encoded bytes.Buffer
+		if err := jpeg.Encode(&encoded, canvas, &jpeg.Options{Quality: 85}); err != nil {
+			return nil, nil, 0, 0, 0, err
+		}
+		imageBytes = encoded.Bytes()
 	}
 
-	b := img.Bounds()
-	if mode != "" && (b.Dx()+b.Dy() > 10000 || b.Dx() > 20*b.Dy() || b.Dy() > 20*b.Dx()) {
-		return nil, nil, 0, errMergedPhotoDimensions
-	}
-	longest := max(b.Dx(), b.Dy())
-	if min(b.Dx(), b.Dy()) <= 0 {
-		return nil, nil, 0, fmt.Errorf("empty preview image")
-	}
-	size := min(1280, max(384, longest))
-	width := max(1, int(math.Round(float64(b.Dx())*float64(size)/float64(longest))))
-	height := max(1, int(math.Round(float64(b.Dy())*float64(size)/float64(longest))))
-	canvasWidth := max(width, (height+19)/20)
-	canvasHeight := max(height, (width+19)/20)
-	canvas := image.NewRGBA(image.Rect(0, 0, canvasWidth, canvasHeight))
-	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
-	x, y := (canvasWidth-width)/2, (canvasHeight-height)/2
-	draw.CatmullRom.Scale(canvas, image.Rect(x, y, x+width, y+height), img, b, draw.Over, nil)
-	var encoded bytes.Buffer
-	if err := jpeg.Encode(&encoded, canvas, &jpeg.Options{Quality: 90}); err != nil {
-		return nil, nil, 0, err
-	}
 	video := source.video || source.media[0].moving()
 	count := actual
 	if mode != "" {
@@ -1031,12 +1143,12 @@ func (t *thumbnails) render(ctx context.Context, source thumbnailSource, media [
 			video = video || item.moving()
 		}
 	}
-	blocks := []previewBlock{{Kind: "media", Image: encoded.Bytes(), Video: video, Count: count}}
+	blocks := []previewBlock{{Kind: "media", Image: imageBytes, Video: video, Count: count}}
 	if source.author != "" {
 		blocks = append(blocks, previewBlock{Kind: "caption", Text: source.author})
 	}
-	small, large, _, _, err := t.renderMessagePreview(ctx, blocks)
-	return small, large, actual, err
+	small, large, width, height, err := t.renderMessagePreview(ctx, blocks)
+	return small, large, width, height, actual, err
 }
 
 func rounded(dst *image.RGBA, r image.Rectangle, radius float32, c color.NRGBA) {
@@ -1077,6 +1189,8 @@ func (t *thumbnails) saveGeneratedDimensions(link *url.URL, work *thumbnailWork)
 
 func (t *thumbnails) warmArtwork(ctx context.Context, link *url.URL, count int) {
 	go func() {
+		t.warmWorkers <- struct{}{}
+		defer func() { <-t.warmWorkers }()
 		t.mu.Lock()
 		work := t.work[link.String()]
 		t.mu.Unlock()

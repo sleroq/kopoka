@@ -23,11 +23,21 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
-const inlinePostTextID = "post:text"
+const (
+	inlinePostTextID           = "post:text"
+	inlineTranslatedPostTextID = "post:text:translated"
+)
 
-func inlinePostTextResult(ctx context.Context, link *url.URL, previews *thumbnails, instant bool) map[string]any {
-	result := inlinePhoto(previews.postTextPreview(ctx, link, instant))
+func isPostTextResult(id string) bool {
+	return id == inlinePostTextID || id == inlineTranslatedPostTextID
+}
+
+func inlinePostTextResult(ctx context.Context, link *url.URL, previews *thumbnails, translation translationSettings, instant bool, earlyPost *fxRichPost, allowEarly bool) map[string]any {
+	result := inlinePhoto(previews.postTextPreviewEarly(ctx, link, translation, instant, earlyPost, allowEarly))
 	result["id"], result["title"] = inlinePostTextID, "Post with text"
+	if translation.Target != "" {
+		result["id"], result["title"] = inlineTranslatedPostTextID, "Post translated to "+languageName(translation.Target)
+	}
 	result["description"] = "Post, quote and reply thread"
 	result["input_message_content"] = map[string]any{
 		"message_text": "Loading X post…", "disable_web_page_preview": true,
@@ -105,14 +115,30 @@ func inputPostMedia(item xMedia) any {
 }
 
 func cachePostMedia(bot *tgbotapi.BotAPI, cacheChat string, media []xMedia, r *inlineRetry) ([]cachedPostMedia, error) {
-	cached := make([]cachedPostMedia, 0, len(media))
-	for _, item := range media {
-		input := inputPostMedia(item)
-		id, err := cachePostMediaItem(bot, cacheChat, item, input, r)
+	if len(media) == 0 {
+		return nil, nil
+	}
+	cached := make([]cachedPostMedia, len(media))
+	if len(media) == 1 {
+		input := inputPostMedia(media[0])
+		id, err := cachePostMediaItem(bot, cacheChat, media[0], input, r)
 		if err != nil {
 			return nil, err
 		}
-		cached = append(cached, cachedPostMedia{kind: mediaBase(input).Type, id: id})
+		cached[0] = cachedPostMedia{kind: mediaBase(input).Type, id: id}
+		return cached, nil
+	}
+	upload := func(i int) error {
+		input := inputPostMedia(media[i])
+		id, err := cachePostMediaItem(bot, cacheChat, media[i], input, r)
+		if err != nil {
+			return err
+		}
+		cached[i] = cachedPostMedia{kind: mediaBase(input).Type, id: id}
+		return nil
+	}
+	if err := downloadGallery(len(media), upload, nil); err != nil {
+		return nil, err
 	}
 	return cached, nil
 }
@@ -366,6 +392,10 @@ func renderInlinePostText(post *fxRichPost, parents []*fxRichPost, more bool, by
 }
 
 func editInlinePostText(ctx context.Context, bot *tgbotapi.BotAPI, db *sql.DB, chosen *tgbotapi.ChosenInlineResult, cacheChat string, link *url.URL, r *inlineRetry) error {
+	return editInlinePostTextCached(ctx, bot, db, chosen, cacheChat, link, nil, r)
+}
+
+func editInlinePostTextCached(ctx context.Context, bot *tgbotapi.BotAPI, db *sql.DB, chosen *tgbotapi.ChosenInlineResult, cacheChat string, link *url.URL, previews *thumbnails, r *inlineRetry) error {
 	type thread struct {
 		post    *fxRichPost
 		parents []*fxRichPost
@@ -373,9 +403,25 @@ func editInlinePostText(ctx context.Context, bot *tgbotapi.BotAPI, db *sql.DB, c
 	}
 	ctx, span := startInlineSpan(ctx, "post_text.materialize")
 	defer span.End()
+	var postCache *xPostCache
+	client := &http.Client{Timeout: 10 * time.Second}
+	if previews != nil {
+		postCache = previews.xPosts
+		if previews.client != nil {
+			client = previews.client
+		}
+	}
+	var translation translationSettings
+	if chosen.ResultID == inlineTranslatedPostTextID {
+		var err error
+		translation, err = loadTranslationSettings(db, chosen.From.ID)
+		if err != nil {
+			return err
+		}
+	}
 	_, fetch := startInlineSpan(ctx, "post_text.fetch")
 	result, err := retryInline(r, func() (thread, error) {
-		post, parents, more, err := loadXPostThread(&http.Client{Timeout: 10 * time.Second}, link)
+		post, parents, more, err := loadXPostThreadCached(client, link, postCache, translation)
 		return thread{post, parents, more}, err
 	})
 	inlineSpanError(fetch, err)

@@ -9,12 +9,9 @@ import (
 	"fmt"
 	"html"
 	"image/jpeg"
-	"io"
 	"log"
 	"net/http"
 	"net/url"
-	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -102,6 +99,8 @@ type fxImage struct {
 	URL          string          `json:"url"`
 	ThumbnailURL string          `json:"thumbnail_url"`
 	Type         string          `json:"type"`
+	Width        int             `json:"width"`
+	Height       int             `json:"height"`
 	Formats      []fxVideoFormat `json:"formats"`
 }
 type fxRichPost struct {
@@ -158,20 +157,29 @@ type fxLinkCard struct {
 
 func (i fxImage) image() postImage { return postImage{URL: i.URL} }
 
+func (p *fxRichPost) displayText(translation translationSettings) (text, source string) {
+	t := p.Translation
+	if translation.Target == "" || t == nil || t.Text == "" || translation.ignores(t.SourceLang) {
+		return p.Text, ""
+	}
+	primary, _, _ := strings.Cut(t.SourceLang, "-")
+	if strings.EqualFold(primary, translation.Target) {
+		return p.Text, ""
+	}
+	return t.Text, languageName(t.SourceLang)
+}
+
 func (p fxRichPost) normalize(translation translationSettings) (renderPost, error) {
 	if p.Author.Name == "" || p.Author.ScreenName == "" {
 		return renderPost{}, fmt.Errorf("FxTwitter response missing author")
 	}
 	out := renderPost{
 		AuthorName: p.Author.Name, AuthorUsername: p.Author.ScreenName,
-		AuthorAvatarURL: p.Author.AvatarURL, Text: p.Text,
+		AuthorAvatarURL:  p.Author.AvatarURL,
 		CreatedTimestamp: p.Created, Likes: p.Likes, Retweets: p.Retweets, Replies: p.Replies,
 		Media: p.Media.normalize(), Poll: p.Poll.forDisplay(),
 	}
-	if t := p.Translation; t != nil && t.Text != "" && !translation.ignores(t.SourceLang) && !strings.EqualFold(strings.SplitN(t.SourceLang, "-", 2)[0], translation.Target) {
-		out.Text = t.Text
-		out.TranslationSource = languageName(t.SourceLang)
-	}
+	out.Text, out.TranslationSource = p.displayText(translation)
 	if p.Quote != nil {
 		q, err := p.Quote.normalize(translation)
 		if err != nil {
@@ -301,12 +309,16 @@ func preparePostImageWithClient(client *http.Client, link *url.URL, theme, zone 
 }
 
 func preparePostImageVariants(client *http.Client, link *url.URL, zone string, translation translationSettings, mergeMain bool) (renderRequest, renderRequest, error) {
+	return preparePostImageVariantsCached(client, link, zone, translation, mergeMain, nil, nil)
+}
+
+func preparePostImageVariantsCached(client *http.Client, link *url.URL, zone string, translation translationSettings, mergeMain bool, posts *xPostCache, mediaCache *mediaByteCache) (renderRequest, renderRequest, error) {
 	location, err := time.LoadLocation(zone)
 	if err != nil {
 		return renderRequest{}, renderRequest{}, err
 	}
 
-	source, err := fetchRichPost(client, xPostLink(link), translation.Target)
+	source, err := posts.fetch(client, xPostLink(link), translation.Target)
 	if err != nil {
 		return renderRequest{}, renderRequest{}, err
 	}
@@ -316,7 +328,7 @@ func preparePostImageVariants(client *http.Client, link *url.URL, zone string, t
 	if err != nil {
 		return renderRequest{}, renderRequest{}, err
 	}
-	chain, more, err := source.replyChain(client, translation, depth)
+	chain, more, err := source.replyChain(client, translation, depth, posts)
 	if err != nil {
 		return renderRequest{}, renderRequest{}, err
 	}
@@ -334,13 +346,8 @@ func preparePostImageVariants(client *http.Client, link *url.URL, zone string, t
 		}
 		bars.Post.Media = &media
 	}
-	if err := loadPostAssets(client, request.Post, request.Images, mergeMain); err != nil {
+	if err := loadAllPostAssets(client, &request, mergeMain, mediaCache); err != nil {
 		return request, bars, err
-	}
-	for _, p := range request.ReplyChain {
-		if err := loadPostAssets(client, p, request.Images, true); err != nil {
-			return request, bars, err
-		}
 	}
 	return request, bars, nil
 }
@@ -356,7 +363,7 @@ func (p renderPost) inTimezone(location *time.Location) renderPost {
 	return p
 }
 
-func (p *fxRichPost) replyChain(client *http.Client, translation translationSettings, depth int) ([]renderPost, bool, error) {
+func (p *fxRichPost) replyChain(client *http.Client, translation translationSettings, depth int, posts *xPostCache) ([]renderPost, bool, error) {
 	var chain []renderPost
 	for len(chain) < replyDepthLimit(depth) && p.ReplyingToStatus != "" {
 		id, err := strconv.ParseUint(p.ReplyingToStatus, 10, 64)
@@ -364,7 +371,7 @@ func (p *fxRichPost) replyChain(client *http.Client, translation translationSett
 			return nil, false, fmt.Errorf("invalid FxTwitter reply parent")
 		}
 		link := &url.URL{Scheme: "https", Host: "x.com", Path: "/i/status/" + strconv.FormatUint(id, 10)}
-		p, err = fetchRichPost(client, link, translation.Target)
+		p, err = posts.fetch(client, link, translation.Target)
 		if err != nil {
 			return nil, false, err
 		}
@@ -399,66 +406,82 @@ func (p renderPost) imageURLs() []string {
 	return urls
 }
 
-func loadPostAssets(client *http.Client, p renderPost, images map[string][]byte, mergePhotos bool) error {
+type postAssetRef struct {
+	key      string
+	fetchURL string
+}
+
+func collectPostAssets(p renderPost, seen map[string]bool, out *[]postAssetRef) error {
+	multiPhoto := p.Media != nil && len(p.Media.Items) == 0 && len(p.Media.Photos) >= 2
 	for _, u := range p.imageURLs() {
 		if u == "" {
 			return fmt.Errorf("FxTwitter response missing image URL")
 		}
-		if _, ok := images[u]; ok {
+		if seen[u] {
 			continue
 		}
-		res, err := client.Get(u)
-		if err != nil {
-			return fmt.Errorf("fetching image: %w", err)
+		seen[u] = true
+		fetchURL := xPreviewPhotoURL(u)
+		if multiPhoto {
+			fetchURL = xPhotoURL(u)
 		}
-		if res.StatusCode != http.StatusOK {
-			_ = res.Body.Close()
-			return upstreamHTTPError{operation: "fetching image", status: res.StatusCode}
-		}
-		data, readErr := io.ReadAll(io.LimitReader(res.Body, 10_000_001))
-		_ = res.Body.Close()
-		if readErr != nil {
-			return readErr
-		}
-		if len(data) == 0 || len(data) > 10_000_000 {
-			return fmt.Errorf("fetching image %s: HTTP %s, %d bytes", u, res.Status, len(data))
-		}
-		images[u] = data
+		*out = append(*out, postAssetRef{key: u, fetchURL: fetchURL})
 	}
+	if p.Quote != nil {
+		return collectPostAssets(*p.Quote, seen, out)
+	}
+	return nil
+}
+
+func preparePostPhotos(p renderPost, images map[string][]byte, mergePhotos bool) error {
 	if p.Media != nil && len(p.Media.Items) == 0 && mergePhotos {
 		if err := p.Media.preparePhotos(images); err != nil {
 			return err
 		}
 	}
 	if p.Quote != nil {
-		return loadPostAssets(client, *p.Quote, images, true)
+		return preparePostPhotos(*p.Quote, images, true)
 	}
 	return nil
 }
 
-func runRenderer(request any) ([]byte, error) {
-	input, err := json.Marshal(request)
-	if err != nil {
-		return nil, err
+func loadAllPostAssets(client *http.Client, request *renderRequest, mergeMain bool, mediaCache *mediaByteCache) error {
+	seen := make(map[string]bool, len(request.Images))
+	for k := range request.Images {
+		seen[k] = true
 	}
-	name := os.Getenv("KOPOKA_RENDERER")
-	if name == "" {
-		name = "kopoka-render"
+	var refs []postAssetRef
+	if err := collectPostAssets(request.Post, seen, &refs); err != nil {
+		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, name)
-	cmd.Stdin = bytes.NewReader(input)
-	var out, stderr bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
+	for _, p := range request.ReplyChain {
+		if err := collectPostAssets(p, seen, &refs); err != nil {
+			return err
 		}
-		return nil, fmt.Errorf("rendering image: %w: %s", err, stderr.String())
 	}
-	return out.Bytes(), nil
+	if len(refs) > 0 {
+		downloaded := make([][]byte, len(refs))
+		err := downloadGallery(len(refs), func(i int) error {
+			data, err := mediaCache.fetch(client, refs[i].fetchURL, 10_000_000)
+			downloaded[i] = data
+			return err
+		}, nil)
+		if err != nil {
+			return err
+		}
+		for i, ref := range refs {
+			request.Images[ref.key] = downloaded[i]
+		}
+	}
+	if err := preparePostPhotos(request.Post, request.Images, mergeMain); err != nil {
+		return err
+	}
+	for _, p := range request.ReplyChain {
+		if err := preparePostPhotos(p, request.Images, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func renderPostImage(request renderRequest) ([]byte, error) {
@@ -504,23 +527,10 @@ func findPostImage(db *sql.DB, id, theme, zone string, translation translationSe
 	media.Media, media.ParseMode = tgbotapi.FileID(file), "HTML"
 	return media, err
 }
-func inlinePostImageResults(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, instant bool) []any {
-	return postImageOptions(ctx, db, user, link, previews, instant, false)
-}
-
-func inlinePostImagePlaceholders(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails) []any {
-	return postImageOptions(ctx, db, user, link, previews, true, true)
-}
-
-func postImageOptions(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, instant, placeholdersOnly bool) []any {
+func postImageOptions(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, translation translationSettings, instant, placeholdersOnly bool) []any {
 	zone, err := loadUserTimezone(db, user)
 	if err != nil {
 		log.Printf("loading post image timezone: %v", err)
-		return nil
-	}
-	translation, err := loadTranslationSettings(db, user)
-	if err != nil {
-		log.Printf("loading post image translation: %v", err)
 		return nil
 	}
 	themes, err := loadPostImageThemes(db, user)
@@ -531,49 +541,86 @@ func postImageOptions(ctx context.Context, db *sql.DB, user int64, link *url.URL
 
 	ctx, span := startInlineSpan(ctx, "post_image.results")
 	defer span.End()
-	var onlyBarsResult chan bool
+
+	var metadata *thumbnailWork
+	var onlyBars bool
+	var earlyPost *fxRichPost
+	var allowEarly bool
 	if !placeholdersOnly {
-		metadata := previews.start(ctx, xPostLink(link))
+		metadata = previews.start(ctx, xPostLink(link))
 		span.AddLink(trace.Link{SpanContext: metadata.spanContext})
-		onlyBarsResult = make(chan bool, 1)
-		go func() {
-			select {
-			case <-metadata.sourceDone:
-				onlyBarsResult <- metadata.moving || !metadata.sourceOK && !errors.Is(metadata.sourceErr, errNoXMedia)
-			case <-time.After(8 * time.Second):
-				onlyBarsResult <- true
-			}
-		}()
+		wait := time.NewTimer(8 * time.Second)
+		select {
+		case <-metadata.sourceDone:
+			onlyBars = metadata.moving || !metadata.sourceOK && !errors.Is(metadata.sourceErr, errNoXMedia)
+			earlyPost = metadata.source.post
+			allowEarly = metadata.sourceOK && metadata.source.hasDimensions()
+		case <-ctx.Done():
+			onlyBars = true
+		case <-wait.C:
+			onlyBars = true
+		}
+		wait.Stop()
 	}
+
+	ownMedia := previewPostMedia(earlyPost)
+	metaHasBars := len(ownMedia) > 1
+	metaDuplicateBars := earlyPost != nil && !onlyBars && len(ownMedia) > 4
+
 	var work *postImagePreviewWork
 	var barsAvailable chan bool
 	if !instant {
-		work = previews.startPostImagePreview(ctx, link, zone, translation, themes.Light, themes.Dark)
-		barsAvailable = make(chan bool, 1)
-		go func() { barsAvailable <- work.postImageHasBars() }()
-	}
-	imageThemes := []string{themes.Light, themes.Dark, themes.Light + "-bars", themes.Dark + "-bars"}
-	var postImages []chan map[string]any
-	for _, theme := range imageThemes {
-		result := make(chan map[string]any, 1)
-		postImages = append(postImages, result)
-		go func() { result <- postImageResult(ctx, db, link, theme, zone, translation, previews, work) }()
+		var wanted []string
+		switch {
+		case onlyBars:
+			wanted = []string{themes.Light + "-bars", themes.Dark + "-bars"}
+		case earlyPost != nil && (!metaHasBars || metaDuplicateBars):
+			wanted = []string{themes.Light, themes.Dark}
+		default:
+			wanted = []string{themes.Light, themes.Dark, themes.Light + "-bars", themes.Dark + "-bars"}
+		}
+		work = previews.startPostImageThemes(ctx, link, zone, translation, wanted...)
+		if !allowEarly {
+			barsAvailable = make(chan bool, 1)
+			go func() { barsAvailable <- work.postImageHasBars(ctx) }()
+		}
 	}
 
-	showBars := barsAvailable == nil || <-barsAvailable
-	duplicateBars := previews.duplicatePostImageBars(link, zone, translation, work)
-	onlyBars := onlyBarsResult != nil && <-onlyBarsResult
-	var results []any
-	for i, result := range postImages {
-		image := <-result
+	showBars := true
+	if allowEarly {
+		showBars = metaHasBars
+	} else if barsAvailable != nil {
+		showBars = <-barsAvailable
+	}
+	duplicateBars := metaDuplicateBars || previews.duplicatePostImageBars(link, zone, translation, work)
+
+	imageThemes := []string{themes.Light, themes.Dark, themes.Light + "-bars", themes.Dark + "-bars"}
+	var selected []string
+	for i, theme := range imageThemes {
 		if i < 2 && !onlyBars || i >= 2 && (onlyBars || showBars && !duplicateBars) {
-			results = append(results, image)
+			selected = append(selected, theme)
 		}
+	}
+	postImages := make([]chan map[string]any, len(selected))
+	for i, theme := range selected {
+		result := make(chan map[string]any, 1)
+		postImages[i] = result
+		go func(theme string) {
+			result <- postImageResultEarly(ctx, db, link, theme, zone, translation, previews, work, earlyPost, allowEarly)
+		}(theme)
+	}
+	results := make([]any, 0, len(postImages))
+	for _, result := range postImages {
+		results = append(results, <-result)
 	}
 	return results
 }
 
 func postImageResult(ctx context.Context, db *sql.DB, link *url.URL, theme, zone string, translation translationSettings, previews *thumbnails, work *postImagePreviewWork) map[string]any {
+	return postImageResultEarly(ctx, db, link, theme, zone, translation, previews, work, nil, false)
+}
+
+func postImageResultEarly(ctx context.Context, db *sql.DB, link *url.URL, theme, zone string, translation translationSettings, previews *thumbnails, work *postImagePreviewWork, earlyPost *fxRichPost, allowEarly bool) map[string]any {
 	_, span := startInlineSpan(ctx, "post_image.cache_lookup")
 	media, err := findPostImage(db, postViewID(link), theme, zone, translation)
 	inlineSpanError(span, err)
@@ -582,7 +629,7 @@ func postImageResult(ctx context.Context, db *sql.DB, link *url.URL, theme, zone
 	if err != nil {
 		log.Printf("loading cached post image: %v", err)
 	}
-	result := inlinePhoto(previews.postImagePreview(ctx, link, theme, zone, translation, work))
+	result := inlinePhoto(previews.postImagePreviewEarly(ctx, link, theme, zone, translation, work, earlyPost, allowEarly))
 	result["id"] = postImageID(link, theme)
 	baseTheme := strings.TrimSuffix(theme, "-bars")
 	result["title"] = "Post image · " + strings.ToUpper(baseTheme[:1]) + baseTheme[1:]

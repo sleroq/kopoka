@@ -90,8 +90,9 @@ func TestMotionViewsIntegration(t *testing.T) {
 				}
 			}
 			selected, _ := url.Parse("https://fxtwitter.com/user/status/42/video/1")
+			translation := defaultTranslationSettings()
 			for _, instant := range []bool{true, false} {
-				results := inlinePostImageResults(context.Background(), db, 1, selected, previews, instant)
+				results := postImageOptions(t.Context(), db, 1, selected, previews, translation, instant, false)
 				if len(results) != 2 {
 					t.Fatalf("instant=%v: post image results %v", instant, results)
 				}
@@ -101,7 +102,7 @@ func TestMotionViewsIntegration(t *testing.T) {
 					}
 				}
 			}
-			result := postImageResult(context.Background(), db, link, "light", defaultTimezone, defaultTranslationSettings(), previews, nil)
+			result := postImageResult(t.Context(), db, link, "light", defaultTimezone, translation, previews, nil)
 			if result["type"] != "photo" || result["id"] != postImageID(link, "light")+":cached" || result["input_message_content"].(map[string]any)["message_text"] != "Loading post image…" {
 				t.Fatalf("inline result %v", result)
 			}

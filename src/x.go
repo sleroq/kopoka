@@ -149,6 +149,15 @@ func selectXMedia(post *xPost, link *url.URL) error {
 }
 
 func fetchXPost(link *url.URL, allowMissingURLs bool) (xPost, error) {
+	return fetchXPostCached(link, allowMissingURLs, nil)
+}
+
+func fetchXPostCached(link *url.URL, allowMissingURLs bool, posts *xPostCache) (xPost, error) {
+	if cached := posts.peek(link); cached != nil {
+		if post, ok := xPostFromRich(cached, link); ok {
+			return post, nil
+		}
+	}
 	client := &http.Client{Timeout: 10 * time.Second}
 	fx, fxErr := fetchFxPost(client, link)
 	if fxErr == nil {
@@ -206,6 +215,25 @@ func fetchXResponse(client *http.Client, link *url.URL, host, target string, res
 		return fmt.Errorf("decoding X link response: %w", err)
 	}
 	return nil
+}
+
+func xPostFromRich(tweet *fxRichPost, link *url.URL) (xPost, bool) {
+	if tweet == nil {
+		return xPost{}, false
+	}
+	items := previewPostMedia(tweet)
+	if len(items) == 0 && tweet.Quote != nil {
+		items = previewPostMedia(tweet.Quote)
+	}
+	media := make([]xMedia, 0, len(items))
+	for _, item := range items {
+		media = append(media, xMedia{Type: item.Type, URL: item.URL})
+	}
+	post := xPost{Text: tweet.Text, Author: tweet.Author.Name, Media: media}
+	if err := validateXPostForLink(post, "FxTwitter", link, true); err != nil {
+		return xPost{}, false
+	}
+	return post, true
 }
 
 func fetchFxPost(client *http.Client, link *url.URL) (xPost, error) {

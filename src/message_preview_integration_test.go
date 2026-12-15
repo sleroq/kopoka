@@ -66,33 +66,8 @@ func newMessagePreviewFixture(t *testing.T) (*messagePreviewFixture, *thumbnails
 
 func (f *messagePreviewFixture) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case strings.HasPrefix(r.URL.Path, "/user/status/"):
-		f.calls.Add(1)
-		id := strings.TrimPrefix(r.URL.Path, "/user/status/")
-
-		tweet := map[string]any{
-			"text":   "A distinctive post",
-			"author": map[string]string{"name": "Artist", "screen_name": "user"},
-		}
-		photo := map[string]any{"type": "photo", "url": f.server.URL + "/image"}
-		switch id {
-		case "1":
-			tweet["media"] = map[string]any{"all": []any{photo, photo}, "photos": []any{photo, photo}}
-		case "2":
-			tweet["media"] = map[string]any{"all": []any{photo}, "photos": []any{photo}}
-		case "3":
-			video := map[string]any{"type": "video", "url": f.server.URL + "/video", "thumbnail_url": f.server.URL + "/image"}
-			tweet["media"] = map[string]any{"all": []any{video}}
-		case "4":
-			tweet["quote"] = map[string]any{
-				"text":   "A distinctive quotation",
-				"author": map[string]string{"name": "Quoted", "screen_name": "quoted"},
-			}
-		case "6":
-			row := "✦" + strings.Repeat("\u2800", 29) + "⣿⣿⣿"
-			tweet["text"] = strings.Join([]string{row, row, row, row}, " ")
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "tweet": tweet})
+	case strings.HasPrefix(r.URL.Path, "/user/status/"), strings.HasPrefix(r.URL.Path, "/i/status/"):
+		f.servePost(w, r.URL.Path)
 	case r.URL.Path == "/image":
 		_, _ = w.Write(f.image)
 	case strings.HasSuffix(r.URL.Path, "/getMe"):
@@ -155,6 +130,50 @@ func (f *messagePreviewFixture) serve(w http.ResponseWriter, r *http.Request) {
 		f.t.Errorf("unexpected request %s", r.URL.Path)
 		http.NotFound(w, r)
 	}
+}
+
+func (f *messagePreviewFixture) servePost(w http.ResponseWriter, path string) {
+	if path == "/i/status/8" || path == "/i/status/8/fr" {
+		_, _ = fmt.Fprint(w, `{"code":200,"tweet":{"author":{"name":"Parent","screen_name":"parent"},"text":"Parent original",
+			"translation":{"source_lang":"en","text":"En réponse"},
+			"quote":{"author":{"name":"Quoted","screen_name":"quoted"},"text":"Déjà français","translation":{"source_lang":"fr-CA","text":"Wrong"}}}}`)
+		return
+	}
+	f.calls.Add(1)
+	id := strings.TrimPrefix(path, "/user/status/")
+
+	tweet := map[string]any{
+		"text":   "A distinctive post",
+		"author": map[string]string{"name": "Artist", "screen_name": "user"},
+	}
+	photo := map[string]any{"type": "photo", "url": f.server.URL + "/image"}
+	switch id {
+	case "1":
+		tweet["media"] = map[string]any{"all": []any{photo, photo}, "photos": []any{photo, photo}}
+	case "2":
+		tweet["media"] = map[string]any{"all": []any{photo}, "photos": []any{photo}}
+	case "3":
+		video := map[string]any{"type": "video", "url": f.server.URL + "/video", "thumbnail_url": f.server.URL + "/image"}
+		tweet["media"] = map[string]any{"all": []any{video}}
+	case "4":
+		tweet["quote"] = map[string]any{
+			"text":   "A distinctive quotation",
+			"author": map[string]string{"name": "Quoted", "screen_name": "quoted"},
+		}
+	case "7", "7/fr":
+		tweet["replying_to_status"] = "8"
+		tweet["quote"] = map[string]any{
+			"text": "Ignored original", "author": map[string]string{"name": "Ignored", "screen_name": "ignored"},
+			"translation": map[string]string{"source_lang": "ru", "text": "Wrong"},
+		}
+		if id == "7/fr" {
+			tweet["translation"] = map[string]string{"source_lang": "ja", "text": "Bonjour <ami> @user"}
+		}
+	case "6":
+		row := "✦" + strings.Repeat("\u2800", 29) + "⣿⣿⣿"
+		tweet["text"] = strings.Join([]string{row, row, row, row}, " ")
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "tweet": tweet})
 }
 
 func (f *messagePreviewFixture) query(t *testing.T, p *thumbnails, bot *tgbotapi.BotAPI, query string) []map[string]any {
@@ -267,6 +286,67 @@ func TestMessagePreviewVideoAndPostText(t *testing.T) {
 	}
 	for _, id := range []string{"x:2", "x:3"} {
 		awaitCachedThumbnail(t, p.db, id, 0)
+	}
+}
+
+func TestTranslatedPostTextPreviewAndDelivery(t *testing.T) {
+	f, p, bot := newMessagePreviewFixture(t)
+	settings, err := saveTranslationSelection(p.db, 1, "target", "fr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := "https://x.com/user/status/7"
+	results := f.query(t, p, bot, link)
+	original := previewResult(t, results, inlinePostTextID)
+	translated := previewResult(t, results, inlineTranslatedPostTextID)
+	u, err := url.Parse(translated["photo_url"].(string))
+	if err != nil || u.Query().Get("target") != "fr" || u.Query().Get("ignored") != "ru" || !strings.Contains(translated["title"].(string), "French") {
+		t.Fatalf("translated option: %v", translated)
+	}
+	plain := servedMessagePreview(t, p, original, "/post-text-preview")
+	french := servedMessagePreview(t, p, translated, "/post-text-preview")
+	if bytes.Equal(plain, french) {
+		t.Fatal("translated preview shows the original")
+	}
+	blocks, err := p.postTextPreviewBlocks(t.Context(), inlineLink(link), settings)
+	if err != nil || !strings.Contains(fmt.Sprint(blocks), "Bonjour <ami> @user") {
+		t.Fatalf("translated preview: %v, %v", blocks, err)
+	}
+	fresh := testPreviews(t, p.db, bot)
+	fresh.client = p.client
+	if !bytes.Equal(french, servedMessagePreview(t, fresh, translated, "/post-text-preview")) {
+		t.Fatal("translated preview changed after cache miss")
+	}
+
+	queue := newMediaQueue(mediaLimits{concurrency: 1, queuePerUser: 20, perHour: 100, perDay: 600})
+	choose := func(id, query string) string {
+		t.Helper()
+		chosen := &tgbotapi.ChosenInlineResult{
+			From: &tgbotapi.User{ID: 1}, ResultID: id, InlineMessageID: "inline", Query: query,
+		}
+		handleChosenInlineResult(time.Now(), bot, nil, p.db, chosen, "@cache", queue, p)
+		select {
+		case edit := <-f.edits:
+			return edit["html"].(string)
+		case <-time.After(time.Second):
+			t.Fatal("no chosen edit")
+			return ""
+		}
+	}
+	translatedHTML := choose(inlineTranslatedPostTextID, link)
+	for _, want := range []string{"Translated from Japanese", "Bonjour &lt;ami&gt;", "https://x.com/user", "En réponse", "Déjà français", "Ignored original"} {
+		if !strings.Contains(translatedHTML, want) {
+			t.Errorf("missing %q in %s", want, translatedHTML)
+		}
+	}
+	if strings.Contains(translatedHTML, "Wrong") || strings.Contains(translatedHTML, "A distinctive post") {
+		t.Errorf("wrong translation policy: %s", translatedHTML)
+	}
+	if html := choose(inlineTranslatedPostTextID, link+" 0"); !strings.Contains(html, "Bonjour") || strings.Contains(html, "<details>") {
+		t.Errorf("wrong translation depth: %s", html)
+	}
+	if html := choose(inlinePostTextID, link); !strings.Contains(html, "A distinctive post") || !strings.Contains(html, "Parent original") || strings.Contains(html, "Translated from") {
+		t.Errorf("original changed: %s", html)
 	}
 }
 

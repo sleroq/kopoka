@@ -134,7 +134,11 @@ func downloadPixivPage(client *http.Client, illust *pixiv.Illust, pageIndex int,
 }
 
 func handleXLink(link *url.URL, metadata *artwork, merge string) ([]any, error) {
-	post, err := fetchXPost(link, false)
+	return handleXLinkCached(link, metadata, merge, nil)
+}
+
+func handleXLinkCached(link *url.URL, metadata *artwork, merge string, posts *xPostCache) ([]any, error) {
+	post, err := fetchXPostCached(link, false, posts)
 	if err != nil {
 		return nil, err
 	}
@@ -234,6 +238,10 @@ func supportedLink(link *url.URL) bool {
 }
 
 func fetchArtPhotos(ctx context.Context, app *pixiv.AppPixivAPI, link *url.URL, metadata *artwork, merge string, progress func(done, total int)) ([]any, error) {
+	return fetchArtPhotosCached(ctx, app, link, metadata, merge, progress, nil)
+}
+
+func fetchArtPhotosCached(ctx context.Context, app *pixiv.AppPixivAPI, link *url.URL, metadata *artwork, merge string, progress func(done, total int), posts *xPostCache) ([]any, error) {
 	_, fetch := startInlineSpan(ctx, "artwork.fetch_media")
 	var photos []any
 	var err error
@@ -241,7 +249,7 @@ func fetchArtPhotos(ctx context.Context, app *pixiv.AppPixivAPI, link *url.URL, 
 	case "www.pixiv.net", "pixiv.net":
 		photos, err = handlePixivLink(app, link, metadata, progress)
 	default:
-		photos, err = handleXLink(link, metadata, merge)
+		photos, err = handleXLinkCached(link, metadata, merge, posts)
 	}
 	inlineSpanError(fetch, err)
 	fetch.End()
@@ -497,6 +505,11 @@ func processMessageLinks(bot *tgbotapi.BotAPI, app *pixiv.AppPixivAPI, db *sql.D
 }
 
 func main() {
+	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport.MaxIdleConns = 128
+		transport.MaxIdleConnsPerHost = 32
+		transport.IdleConnTimeout = 90 * time.Second
+	}
 	limits, err := mediaLimitsFromEnv()
 	if err != nil {
 		log.Fatalf("invalid media configuration: %v", err)

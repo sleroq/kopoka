@@ -421,8 +421,17 @@ func inlineArtworkResults(ctx context.Context, db *sql.DB, user int64, link *url
 func inlineArtworkResultsWithin(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, explicit bool, budget time.Duration) artworkQueryAnswer {
 	ctx, span := startInlineSpan(ctx, "inline.preview_wait")
 	defer span.End()
+	// Give per-variant waits a soft deadline slightly inside the overall budget so
+	// ready previews are returned (and stragglers degrade to early URLs) instead of
+	// discarding everything on timeout.
+	softBudget := budget - 150*time.Millisecond
+	if softBudget <= 0 {
+		softBudget = budget
+	}
+	softCtx, cancel := context.WithTimeout(ctx, softBudget)
+	defer cancel()
 	results := make(chan artworkQueryAnswer, 1)
-	go func() { results <- previewArtworkResults(ctx, db, user, link, previews, explicit) }()
+	go func() { results <- previewArtworkResults(softCtx, db, user, link, previews, explicit) }()
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
@@ -438,9 +447,37 @@ func inlineArtworkResultsWithin(ctx context.Context, db *sql.DB, user int64, lin
 }
 
 func inlinePostViewsFallback(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails) artworkQueryAnswer {
-	results := inlinePostImagePlaceholders(ctx, db, user, link, previews)
-	results = append(results, inlinePostTextResult(ctx, link, previews, true))
+	results := inlinePostViews(ctx, db, user, link, previews, true, true)
 	return artworkQueryAnswer{results: results, outcome: "fallback"}
+}
+
+func inlinePostViews(ctx context.Context, db *sql.DB, user int64, link *url.URL, previews *thumbnails, instant, placeholdersOnly bool) []any {
+	var earlyPost *fxRichPost
+	var allowEarly bool
+	if !instant {
+		meta := previews.start(ctx, xPostLink(link))
+		select {
+		case <-meta.sourceDone:
+			earlyPost = meta.source.post
+			allowEarly = meta.sourceOK && meta.source.hasDimensions()
+		default:
+		}
+	}
+	original := make(chan map[string]any, 1)
+	go func() {
+		original <- inlinePostTextResult(ctx, link, previews, translationSettings{}, instant, earlyPost, allowEarly)
+	}()
+	translation, err := loadTranslationSettings(db, user)
+	if err != nil {
+		log.Printf("loading post translation: %v", err)
+		return []any{<-original}
+	}
+	translated := make(chan map[string]any, 1)
+	go func() {
+		translated <- inlinePostTextResult(ctx, link, previews, translation, instant, earlyPost, allowEarly)
+	}()
+	images := postImageOptions(ctx, db, user, link, previews, translation, instant, placeholdersOnly)
+	return append(images, <-original, <-translated)
 }
 
 func inlineArtworkFallback(ctx context.Context, db *sql.DB, link *url.URL, previews *thumbnails) artworkQueryAnswer {
@@ -466,10 +503,7 @@ func previewArtworkResults(ctx context.Context, db *sql.DB, user int64, link *ur
 	}
 	span.SetAttributes(attribute.Bool("inline.instant", instant), attribute.Bool("inline.explicit_media", explicit))
 	if xLinkHosts[strings.ToLower(link.Host)] && xPostDepth(link) >= 0 {
-		text := make(chan map[string]any, 1)
-		go func() { text <- inlinePostTextResult(ctx, link, previews, instant) }()
-		results := inlinePostImageResults(ctx, db, user, link, previews, instant)
-		return artworkQueryAnswer{results: append(results, <-text), outcome: "ok"}
+		return artworkQueryAnswer{results: inlinePostViews(ctx, db, user, link, previews, instant, false), outcome: "ok"}
 	}
 	if !instant {
 		if err := inlinePreviewSource(ctx, db, link, previews); err != nil {
@@ -495,12 +529,9 @@ func previewArtworkResults(ctx context.Context, db *sql.DB, user int64, link *ur
 	go func() { merged <- inlineMergedResult(ctx, link, previews, instant, false) }()
 	go func() { bars <- inlineMergedResult(ctx, link, previews, instant, true) }()
 
-	var postImages []any
-	var postText chan map[string]any
+	var postViews []any
 	if xLinkHosts[strings.ToLower(link.Host)] {
-		postText = make(chan map[string]any, 1)
-		go func() { postText <- inlinePostTextResult(ctx, link, previews, instant) }()
-		postImages = inlinePostImageResults(ctx, db, user, link, previews, instant)
+		postViews = inlinePostViews(ctx, db, user, link, previews, instant, false)
 	}
 
 	var results []any
@@ -514,10 +545,7 @@ func previewArtworkResults(ctx context.Context, db *sql.DB, user int64, link *ur
 	if result := <-bars; result != nil {
 		results = append(results, result)
 	}
-	results = append(results, postImages...)
-	if postText != nil {
-		results = append(results, <-postText)
-	}
+	results = append(results, postViews...)
 	return artworkQueryAnswer{results, art.cache, "ok"}
 }
 
@@ -549,6 +577,9 @@ func inlinePreviewSource(ctx context.Context, db *sql.DB, link *url.URL, preview
 		}
 		inlineSpanError(span, work.sourceErr)
 		return work.sourceErr
+	case <-ctx.Done():
+		inlineSpanError(span, context.DeadlineExceeded)
+		return context.DeadlineExceeded
 	case <-time.After(inlinePreviewBudget):
 		inlineSpanError(span, context.DeadlineExceeded)
 		return context.DeadlineExceeded
@@ -728,7 +759,7 @@ func handleChosenInlineResult(received time.Time, bot *tgbotapi.BotAPI, app *pix
 	}
 	link, theme := chosenPostLink(chosen)
 	cachedID, cachedPreview := strings.CutSuffix(chosen.ResultID, ":preview")
-	if !cachedPreview && theme == "" && chosen.ResultID != inlinePostTextID && chosen.ResultID != inlineResultID && chosen.ResultID != inlineCarouselResultID && chosen.ResultID != inlineMergedResultID && chosen.ResultID != inlineBarsResultID {
+	if !cachedPreview && theme == "" && !isPostTextResult(chosen.ResultID) && chosen.ResultID != inlineResultID && chosen.ResultID != inlineCarouselResultID && chosen.ResultID != inlineMergedResultID && chosen.ResultID != inlineBarsResultID {
 		id := chosen.ResultID
 		if parent, index, ok := strings.Cut(id, ":item:"); ok {
 			if n, err := strconv.Atoi(index); err == nil && n >= 0 {
@@ -749,7 +780,7 @@ func handleChosenInlineResult(received time.Time, bot *tgbotapi.BotAPI, app *pix
 		route = "cached_artwork"
 	case theme != "":
 		route = "post_image"
-	case chosen.ResultID == inlinePostTextID:
+	case isPostTextResult(chosen.ResultID):
 		route = "post_text"
 	case chosen.ResultID == inlineCarouselResultID:
 		route = "carousel"
@@ -773,7 +804,7 @@ func handleChosenInlineResult(received time.Time, bot *tgbotapi.BotAPI, app *pix
 		return err
 	})
 	label := "artwork"
-	if chosen.ResultID == inlinePostTextID {
+	if isPostTextResult(chosen.ResultID) {
 		label = "post"
 	}
 	failure := ""
@@ -806,7 +837,7 @@ func chosenPostLink(chosen *tgbotapi.ChosenInlineResult) (*url.URL, string) {
 	_, media := xMediaSelection(original)
 	if media == 0 && number >= 0 {
 		depthLink := withPostDepth(original, number)
-		if chosen.ResultID == inlinePostTextID || postImageTheme(chosen.ResultID, depthLink) != "" {
+		if isPostTextResult(chosen.ResultID) || postImageTheme(chosen.ResultID, depthLink) != "" {
 			link = depthLink
 		}
 	}
@@ -852,7 +883,7 @@ func deliverChosenInlineResult(ctx context.Context, bot *tgbotapi.BotAPI, app *p
 		if link == nil || !xLinkHosts[strings.ToLower(link.Host)] {
 			return fmt.Errorf("invalid X post URL")
 		}
-		return editInlinePostText(ctx, bot, db, chosen, cacheChat, link, retry)
+		return editInlinePostTextCached(ctx, bot, db, chosen, cacheChat, link, previews, retry)
 	default:
 		return editInlineArtwork(ctx, bot, app, db, chosen, cacheChat, previews, retry)
 	}
@@ -913,10 +944,14 @@ func editInlineArtwork(ctx context.Context, bot *tgbotapi.BotAPI, app *pixiv.App
 		merge = "bars"
 		a.ID += ":merged:bars"
 	}
+	var postCache *xPostCache
+	if previews != nil {
+		postCache = previews.xPosts
+	}
 	downloading := inlineMediaProgress(bot, chosen.InlineMessageID, "Downloading")
 	photos, err := retryInline(retry, func() ([]any, error) {
 		address := *link
-		photos, err := fetchArtPhotos(ctx, app, &address, &a, merge, downloading)
+		photos, err := fetchArtPhotosCached(ctx, app, &address, &a, merge, downloading, postCache)
 		if err == nil {
 			link = &address
 		}
@@ -1046,13 +1081,7 @@ func cacheInlinePhotoAlbum(bot *tgbotapi.BotAPI, chat string, photos []any, retr
 	for _, message := range messages {
 		messageIDs = append(messageIDs, message.MessageID)
 	}
-	if len(messageIDs) > 0 {
-		encoded, _ := json.Marshal(messageIDs)
-		params := tgbotapi.Params{"chat_id": chat, "message_ids": string(encoded)}
-		if _, err := bot.MakeRequest("deleteMessages", params); err != nil {
-			log.Printf("deleting inline cache album: %v", err)
-		}
-	}
+	enqueueCacheDelete(bot, chat, messageIDs...)
 	if len(messages) != len(photos) {
 		return nil, fmt.Errorf("inline upload returned %d of %d photos", len(messages), len(photos))
 	}
@@ -1120,10 +1149,7 @@ func cacheInlineMediaWithVideoRetry(bot *tgbotapi.BotAPI, chat string, item any,
 		return "", "", fmt.Errorf("uploading inline media: %w", err)
 	}
 
-	deletion := tgbotapi.DeleteMessageConfig{ChatID: chatID, ChannelUsername: channel, MessageID: message.MessageID}
-	if _, err := bot.Request(deletion); err != nil {
-		log.Printf("deleting inline cache message: %v", err)
-	}
+	enqueueCacheDelete(bot, chat, message.MessageID)
 
 	if base.Type == "animation" {
 		if message.Animation == nil || message.Animation.FileID == "" {

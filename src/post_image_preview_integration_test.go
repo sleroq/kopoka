@@ -252,7 +252,7 @@ func TestPostImagePreviewRetryAfterFailure(t *testing.T) {
 	if photo := previews.postImagePreview(context.Background(), link, "light", defaultTimezone, defaultTranslationSettings(), retry); !strings.Contains(photo.photoURL, "/post-image-preview?") {
 		t.Fatalf("retry: %+v", photo)
 	}
-	if calls.Load() != 2 {
+	if calls.Load() != 1 {
 		t.Fatalf("metadata requests: %d", calls.Load())
 	}
 }
@@ -331,7 +331,7 @@ func TestPostImagePreviewTimezones(t *testing.T) {
 		}
 		images = append(images, response.Body.Bytes())
 	}
-	if bytes.Equal(images[0], images[1]) || calls.Load() != 2 {
+	if bytes.Equal(images[0], images[1]) || calls.Load() != 1 {
 		t.Fatalf("images equal=%v fetches=%d", bytes.Equal(images[0], images[1]), calls.Load())
 	}
 }

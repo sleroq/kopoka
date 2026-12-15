@@ -1,7 +1,8 @@
-use std::{cell::RefCell, collections::HashMap, sync::LazyLock};
+use std::{cell::RefCell, collections::HashMap, io::Cursor, sync::LazyLock};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use image::ImageReader;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use takumi::{measure, prelude::*, write_image};
@@ -178,9 +179,15 @@ impl Card<'_> {
         let bytes = STANDARD
             .decode(encoded)
             .with_context(|| format!("invalid base64 image: {url}"))?;
-        let image = image::load_from_memory(&bytes)
+        let (w, h) = ImageReader::new(Cursor::new(&bytes))
+            .with_guessed_format()
+            .with_context(|| format!("invalid image asset: {url}"))?
+            .into_dimensions()
             .with_context(|| format!("invalid image asset: {url}"))?;
-        Ok((bytes, image.width(), image.height()))
+        if w == 0 || h == 0 {
+            bail!("empty image asset: {url}");
+        }
+        Ok((bytes, w, h))
     }
     fn image_node(bytes: Vec<u8>, width: f32, height: f32, radius: f32) -> Node {
         styled(
@@ -613,7 +620,7 @@ fn format_count(count: Option<u64>) -> String {
     }
 }
 
-pub fn render(request: Request) -> Result<Vec<u8>> {
+pub fn render(request: Request, fonts: &Fonts) -> Result<Vec<u8>> {
     let empty = HashMap::new();
     let (background, text_color, secondary, border) = match request.theme {
         Theme::Light => ("#ffffff", "#0f1419", "#536471", "#cfd9de"),
@@ -663,26 +670,11 @@ pub fn render(request: Request) -> Result<Vec<u8>> {
     );
     let mut paths = vec![None; card.motions.borrow().len()];
     collect_paths(&root, &mut Vec::new(), &mut paths);
-    let mut fonts = Fonts::default();
-    for bytes in [
-        include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice(),
-        include_bytes!("../assets/fonts/Inter-Bold.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSans-Regular.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSansCJKsc-Regular.otf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSansMath-Regular.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoColorEmoji.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf").as_slice(),
-        include_bytes!("../assets/fonts/NotoSansArabic[wght].ttf").as_slice(),
-    ] {
-        fonts
-            .register(FontResource::new(bytes))
-            .context("register embedded font")?;
-    }
     let viewport = Viewport::new((Some(1100), None)).with_device_pixel_ratio(2.0);
     let options = RenderOptions::builder()
         .viewport(viewport)
         .node(root)
-        .fonts(&fonts)
+        .fonts(fonts)
         .build();
     let measured = measure(options.clone()).context("measure card")?;
     if !request.scene && measured.height.ceil() > 8900.0 {

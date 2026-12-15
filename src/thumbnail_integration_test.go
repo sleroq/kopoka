@@ -298,8 +298,8 @@ func reopenCachedThumbnail(t *testing.T, s *thumbnailTestServer, bot *tgbotapi.B
 		t.Fatalf("thumbnail via alternate host: %#v", cached)
 	}
 	query.Query = "https://x.com/user/status/1"
-	if s.upstream.Load() != before || s.downloads.Load() != 2 {
-		t.Fatalf("metadata requests = %d (before %d), image downloads = %d; want no new metadata and 2 downloads",
+	if s.upstream.Load() != before || s.downloads.Load() != 1 {
+		t.Fatalf("metadata requests = %d (before %d), image downloads = %d; want no new metadata and 1 download",
 			s.upstream.Load(), before, s.downloads.Load())
 	}
 	if err := toggleInstantInline(db, query.From.ID, "x"); err != nil {

@@ -104,13 +104,13 @@ func TestPostImageBarsInlineResults(t *testing.T) {
 	} {
 		link := inlineLink("https://x.com/user/status/" + tc.id)
 		results := inlineArtworkResults(context.Background(), db, tc.user, link, previews, false).results
-		if len(results) == 0 || results[len(results)-1].(map[string]any)["id"] != "post:text" {
+		if len(results) < 2 || results[len(results)-2].(map[string]any)["id"] != inlinePostTextID || results[len(results)-1].(map[string]any)["id"] != inlineTranslatedPostTextID {
 			t.Fatalf("id=%s user=%d results=%v", tc.id, tc.user, results)
 		}
 		artwork, postImages := 0, 0
 		for _, item := range results {
 			id := item.(map[string]any)["id"].(string)
-			if id == "post:text" {
+			if isPostTextResult(id) {
 				continue
 			}
 			if strings.HasPrefix(id, "post-image:") {
@@ -173,7 +173,8 @@ cat "$TEST_IMAGE"
 	previews.client = &http.Client{Transport: redirectTransport{target, http.DefaultTransport}}
 	link := inlineLink("https://x.com/user/status/123")
 
-	ids := func(results []any) string {
+	ids := func(instant bool) string {
+		results := postImageOptions(t.Context(), db, 1, link, previews, defaultTranslationSettings(), instant, false)
 		var names []string
 		for _, item := range results {
 			names = append(names, strings.Split(item.(map[string]any)["id"].(string), ":")[1])
@@ -181,16 +182,16 @@ cat "$TEST_IMAGE"
 		return strings.Join(names, ",")
 	}
 
-	if got := ids(inlinePostImageResults(context.Background(), db, 1, link, previews, true)); got != "light,dark,light-bars,dark-bars" {
-		t.Fatalf("instant without preparation: %s", got)
+	if got := ids(true); got != "light,dark" {
+		t.Fatalf("instant with carousel metadata: %s", got)
 	}
 	if fetches.Load() == 0 {
 		t.Fatal("instant mode did not fetch post media")
 	}
-	if got := ids(inlinePostImageResults(context.Background(), db, 1, link, previews, false)); got != "light,dark" {
+	if got := ids(false); got != "light,dark" {
 		t.Fatalf("carousel: %s", got)
 	}
-	if got := ids(inlinePostImageResults(context.Background(), db, 1, link, previews, true)); got != "light,dark" {
+	if got := ids(true); got != "light,dark" {
 		t.Fatalf("instant with preparation: %s", got)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "bars")); !os.IsNotExist(err) {
@@ -203,10 +204,10 @@ cat "$TEST_IMAGE"
 	if err := savePostImageTheme(db, 1, "dim"); err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(inlinePostImageResults(context.Background(), db, 1, link, previews, false)); got != "warm,dim" {
+	if got := ids(false); got != "warm,dim" {
 		t.Fatalf("warm and dim carousel: %s", got)
 	}
-	if got := ids(inlinePostImageResults(context.Background(), db, 1, link, previews, true)); got != "warm,dim" {
+	if got := ids(true); got != "warm,dim" {
 		t.Fatalf("instant warm and dim carousel: %s", got)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "bars")); !os.IsNotExist(err) {

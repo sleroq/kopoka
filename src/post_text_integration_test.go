@@ -45,6 +45,7 @@ type postTextServer struct {
 	results      []map[string]any
 	edits        []url.Values
 	uploads      []string
+	uploadIDs    map[string]string
 	uploadErrors map[string]string
 	paths        []string
 	message      url.Values
@@ -238,11 +239,17 @@ func (s *postTextServer) telegram(w http.ResponseWriter, r *http.Request) {
 			upload = kind + ":multipart"
 		}
 		s.uploads = append(s.uploads, upload)
-		if message := s.uploadErrors[r.FormValue(field)]; message != "" {
-			_, _ = fmt.Fprintf(w, `{"ok":false,"error_code":400,"description":%q}`, message)
+		uploadCount := len(s.uploads)
+		errMsg := s.uploadErrors[r.FormValue(field)]
+		if errMsg != "" {
+			_, _ = fmt.Fprintf(w, `{"ok":false,"error_code":400,"description":%q}`, errMsg)
 			return
 		}
-		id := fmt.Sprintf("file%d", len(s.uploads))
+		id := fmt.Sprintf("file%d", uploadCount)
+		if s.uploadIDs == nil {
+			s.uploadIDs = make(map[string]string)
+		}
+		s.uploadIDs[id] = upload
 		if kind == "photo" {
 			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":42,"photo":[{"file_id":%q}]}}`, id)
 		} else {
@@ -254,7 +261,7 @@ func (s *postTextServer) telegram(w http.ResponseWriter, r *http.Request) {
 				}
 			}`, id)
 		}
-	case strings.HasSuffix(r.URL.Path, "/deleteMessage"):
+	case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/deleteMessages"):
 		_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 	case strings.HasSuffix(r.URL.Path, "/editMessageText"), strings.HasSuffix(r.URL.Path, "/editMessageMedia"):
 		s.edits = append(s.edits, r.Form)
@@ -427,7 +434,9 @@ func TestXPostInlineFormats(t *testing.T) {
 			t.Fatalf("non-photo result breaks gallery: %#v", result)
 		}
 	}
-	result := api.results[len(api.results)-1]
+	translated := previewResult(t, api.results, inlineTranslatedPostTextID)
+	translatedIcon := servedMessagePreview(t, previews, translated, "/post-text-placeholder.jpg")
+	result := previewResult(t, api.results, inlinePostTextID)
 	icon := "https://preview.example.com/post-text-placeholder.jpg"
 	content := result["input_message_content"].(map[string]any)
 	if result["id"] != inlinePostTextID || result["photo_url"] != icon || result["thumbnail_url"] != icon ||
@@ -438,12 +447,12 @@ func TestXPostInlineFormats(t *testing.T) {
 	previews.ServeHTTP(response, httptest.NewRequest("GET", icon, nil))
 	image, err := jpeg.DecodeConfig(bytes.NewReader(response.Body.Bytes()))
 	if err != nil || response.Code != http.StatusOK || response.Header().Get("Content-Type") != "image/jpeg" ||
-		image.Width != 384 || image.Height != 384 || bytes.Equal(response.Body.Bytes(), previews.placeholders[false]) {
+		image.Width != 384 || image.Height != 384 || bytes.Equal(response.Body.Bytes(), previews.placeholders[false]) || bytes.Equal(response.Body.Bytes(), translatedIcon) {
 		t.Fatalf("post icon: status %d, image %+v, error %v", response.Code, image, err)
 	}
 	previews.client = &http.Client{}
 	previewLink, _ := url.Parse(link)
-	blocks, err := previews.postTextPreviewBlocks(context.Background(), previewLink)
+	blocks, err := previews.postTextPreviewBlocks(context.Background(), previewLink, translationSettings{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,8 +529,22 @@ func testXPostRichFormat(t *testing.T, api *postTextServer, choose func(int64, s
 		strings.Index(richPayload.HTML, "Quoted text") > strings.Index(richPayload.HTML, "tg://photo?id=2") {
 		t.Fatalf("rich thread or media order: %s", richPayload.HTML)
 	}
-	if len(richPayload.Media) != 7 || richPayload.Media[0].Media.Type != "photo" || richPayload.Media[1].Media.Type != "video" || richPayload.Media[6].Media.Media != "file7" || strings.Join(api.uploads, ",") != "https://media.example/main.jpg,https://media.example/main.mp4,https://media.example/quote.jpg,https://media.example/parent.jpg,https://media.example/parent.jpg,https://media.example/parent.jpg,https://media.example/parent-quote.jpg" {
+	wantURLs := []string{
+		"https://media.example/main.jpg",
+		"https://media.example/main.mp4",
+		"https://media.example/quote.jpg",
+		"https://media.example/parent.jpg",
+		"https://media.example/parent.jpg",
+		"https://media.example/parent.jpg",
+		"https://media.example/parent-quote.jpg",
+	}
+	if len(richPayload.Media) != len(wantURLs) || richPayload.Media[0].Media.Type != "photo" || richPayload.Media[1].Media.Type != "video" || len(api.uploads) != len(wantURLs) {
 		t.Fatalf("rich attachments: %#v, uploads %v", richPayload.Media, api.uploads)
+	}
+	for i, wantURL := range wantURLs {
+		if gotURL := api.uploadIDs[richPayload.Media[i].Media.Media]; gotURL != wantURL {
+			t.Fatalf("attachment %d (%s) = %q, want %q", i, richPayload.Media[i].Media.Media, gotURL, wantURL)
+		}
 	}
 
 	if strings.Join(api.paths, ",") != "/i/status/4,/i/status/3,/i/status/2" {
