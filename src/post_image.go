@@ -759,12 +759,18 @@ func editInlinePostImage(ctx context.Context, bot *tgbotapi.BotAPI, db *sql.DB, 
 	base := mediaBase(media)
 	file, cached := base.Media.(tgbotapi.FileID)
 	if !cached {
+		if isMovingMediaKind(base.Type) {
+			inlineUploadStep(bot, chosen.InlineMessageID, 0, 1)
+		}
 		uploadCtx, upload := startInlineSpan(ctx, "post_image.cache_upload")
 		_, id, err := cacheInlineMediaWithVideoRetry(telegramWithContext(bot, uploadCtx), cacheChat, media, true, r)
 		inlineSpanError(upload, err)
 		upload.End()
 		if err != nil {
 			return err
+		}
+		if isMovingMediaKind(base.Type) {
+			inlineUploadStep(bot, chosen.InlineMessageID, 1, 1)
 		}
 		if err := savePostImage(db, link, theme, zone, translation, base.Type, id, base.Caption); err != nil {
 			log.Printf("saving inline post image: %v", err)

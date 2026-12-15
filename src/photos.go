@@ -33,6 +33,10 @@ func downloadArtPhoto(client *http.Client, file tgbotapi.RequestFileData) (image
 }
 
 func mergeArtPhotos(photos []any) []any {
+	return mergeArtPhotosWithProgress(photos, nil)
+}
+
+func mergeArtPhotosWithProgress(photos []any, progress func(done, total int)) []any {
 	if len(photos) < 2 {
 		return photos
 	}
@@ -53,7 +57,7 @@ func mergeArtPhotos(photos []any) []any {
 					}
 					end++
 				}
-				result = append(result, mergeArtPhotos(photos[start:end])...)
+				result = append(result, mergeArtPhotosWithProgress(photos[start:end], progress)...)
 				start = end
 			}
 			return result
@@ -61,14 +65,18 @@ func mergeArtPhotos(photos []any) []any {
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
 	images := make([]image.Image, len(photos))
-	for i, media := range photos {
-		photo := media.(tgbotapi.InputMediaPhoto)
+	download := func(i int) error {
+		photo := photos[i].(tgbotapi.InputMediaPhoto)
 		img, err := downloadArtPhoto(client, photo.Media)
 		if err != nil {
-			log.Printf("Warning: unable to merge art photos: %v", err)
-			return photos
+			return err
 		}
 		images[i] = img
+		return nil
+	}
+	if err := downloadGallery(len(photos), download, progress); err != nil {
+		log.Printf("Warning: unable to merge art photos: %v", err)
+		return photos
 	}
 
 	var merged []any
@@ -94,6 +102,10 @@ func mergeArtPhotos(photos []any) []any {
 }
 
 func forceMergePanels(photos []any, bars bool) ([]any, error) {
+	return forceMergePanelsWithProgress(photos, bars, nil)
+}
+
+func forceMergePanelsWithProgress(photos []any, bars bool, progress func(done, total int)) ([]any, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
 	result := make([]any, 0, len(photos))
 
@@ -116,14 +128,20 @@ func forceMergePanels(photos []any, bars bool) ([]any, error) {
 			continue
 		}
 
-		images := make([]image.Image, 0, end-start)
-		width, height := 0, 0
-		for _, item := range photos[start:end] {
-			img, err := downloadArtPhoto(client, item.(tgbotapi.InputMediaPhoto).Media)
+		images := make([]image.Image, end-start)
+		download := func(i int) error {
+			img, err := downloadArtPhoto(client, photos[start+i].(tgbotapi.InputMediaPhoto).Media)
 			if err != nil {
-				return nil, fmt.Errorf("downloading photo for merge: %w", err)
+				return fmt.Errorf("downloading photo for merge: %w", err)
 			}
-			images = append(images, img)
+			images[i] = img
+			return nil
+		}
+		if err := downloadGallery(end-start, download, progress); err != nil {
+			return nil, err
+		}
+		width, height := 0, 0
+		for _, img := range images {
 			height = max(height, img.Bounds().Dy())
 		}
 		for i, img := range images {
@@ -316,6 +334,33 @@ func sendPhotoBatchWithVideoRetry(bot *tgbotapi.BotAPI, chatID int64, replyID in
 	return retryPhotoURLs(bot, chatID, replyID, batch, err)
 }
 
+func downloadPhotoForUpload(client *http.Client, address tgbotapi.FileURL) (tgbotapi.FileBytes, error) {
+	file, err := downloadArtFile(client, address)
+	if err != nil {
+		return tgbotapi.FileBytes{}, err
+	}
+	img, _, err := image.Decode(bytes.NewReader(file.Bytes))
+	if err != nil {
+		return tgbotapi.FileBytes{}, err
+	}
+	size := img.Bounds().Size()
+	if max(size.X, size.Y) > 20*min(size.X, size.Y) {
+		width, height := max(size.X, (size.Y+19)/20), max(size.Y, (size.X+19)/20)
+		canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+		draw.Draw(canvas, canvas.Bounds(), image.White, image.Point{}, draw.Src)
+		offset := image.Pt((width-size.X)/2, (height-size.Y)/2)
+		draw.Draw(canvas, image.Rectangle{Min: offset, Max: offset.Add(size)}, img, img.Bounds().Min, draw.Src)
+		file, err = mergedPhotoFile(canvas)
+		if err != nil {
+			return tgbotapi.FileBytes{}, err
+		}
+		if file.Bytes == nil {
+			return tgbotapi.FileBytes{}, fmt.Errorf("padded photo exceeds Telegram's 10 MB limit")
+		}
+	}
+	return file, nil
+}
+
 func retryPhotoURLs(bot *tgbotapi.BotAPI, chatID int64, replyID int, batch []any, originalErr error) ([]tgbotapi.Message, error) {
 	client := &http.Client{Timeout: 30 * time.Second}
 	downloaded := false
@@ -325,35 +370,16 @@ func retryPhotoURLs(bot *tgbotapi.BotAPI, chatID int64, replyID int, batch []any
 		if !ok {
 			continue
 		}
-		url, ok := photo.Media.(tgbotapi.FileURL)
+		address, ok := photo.Media.(tgbotapi.FileURL)
 		if !ok {
 			continue
 		}
 		if !downloaded {
 			log.Printf("Warning: Telegram rejected photo URLs; retrying batch with uploads: %v", originalErr)
 		}
-		file, err := downloadArtFile(client, url)
+		file, err := downloadPhotoForUpload(client, address)
 		if err != nil {
 			return nil, err
-		}
-		img, _, err := image.Decode(bytes.NewReader(file.Bytes))
-		if err != nil {
-			return nil, err
-		}
-		size := img.Bounds().Size()
-		if max(size.X, size.Y) > 20*min(size.X, size.Y) {
-			width, height := max(size.X, (size.Y+19)/20), max(size.Y, (size.X+19)/20)
-			canvas := image.NewRGBA(image.Rect(0, 0, width, height))
-			draw.Draw(canvas, canvas.Bounds(), image.White, image.Point{}, draw.Src)
-			offset := image.Pt((width-size.X)/2, (height-size.Y)/2)
-			draw.Draw(canvas, image.Rectangle{Min: offset, Max: offset.Add(size)}, img, img.Bounds().Min, draw.Src)
-			file, err = mergedPhotoFile(canvas)
-			if err != nil {
-				return nil, err
-			}
-			if file.Bytes == nil {
-				return nil, fmt.Errorf("padded photo exceeds Telegram's 10 MB limit")
-			}
 		}
 		photo.Media = file
 		batch[i] = photo

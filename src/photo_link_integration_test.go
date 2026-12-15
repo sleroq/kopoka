@@ -58,6 +58,8 @@ func (api *photoLinkServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/sendPhoto"):
 		api.captions = append(api.captions, r.FormValue("caption"))
 		_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":42,"photo":[{"file_id":"photo2","width":1,"height":1}]}}`)
+	case strings.HasSuffix(r.URL.Path, "/editMessageReplyMarkup"):
+		_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 	case strings.HasSuffix(r.URL.Path, "/answerInlineQuery"):
 		api.inlineResults = r.FormValue("results")
 		_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)

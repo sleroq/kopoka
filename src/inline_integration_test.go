@@ -268,8 +268,11 @@ func TestInlineTelegramFlow(t *testing.T) {
 			gotCalls := strings.Join(calls, ",")
 			gotProgress := append([]string(nil), progress...)
 			mu.Unlock()
-			if count <= 5 && len(gotProgress) != 0 {
+			if count == 1 && len(gotProgress) != 0 {
 				t.Fatalf("unexpected progress: %v", gotProgress)
+			}
+			if count == 2 && !slices.Contains(gotProgress, "Uploading ████████ 2/2") {
+				t.Fatalf("missing upload progress for count=2: %v", gotProgress)
 			}
 			if count == 12 && (!slices.Contains(gotProgress, "Still working…") || !slices.Contains(gotProgress, "Uploading ████████ 12/12")) {
 				t.Fatalf("missing progress: %v", gotProgress)
@@ -1197,6 +1200,8 @@ func TestXVideoChatAndInline(t *testing.T) {
 				case strings.HasSuffix(r.URL.Path, "/editMessageMedia"), strings.HasSuffix(r.URL.Path, "/editMessageText"):
 					edit = r.Form
 					_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+				case strings.HasSuffix(r.URL.Path, "/editMessageReplyMarkup"):
+					_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 				case strings.HasSuffix(r.URL.Path, "/answerInlineQuery"):
 					if err := json.Unmarshal([]byte(r.FormValue("results")), &answer); err != nil {
 						t.Error(err)
@@ -1334,6 +1339,8 @@ func TestInlineVideoURLRetryAnimation(t *testing.T) {
 			if r.FormValue("chat_id") != "@cache" || r.FormValue("message_id") != "42" {
 				t.Errorf("deletion: %v", r.Form)
 			}
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case strings.HasSuffix(r.URL.Path, "/editMessageReplyMarkup"):
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 		case strings.HasSuffix(r.URL.Path, "/editMessageMedia"):
 			if err := json.Unmarshal([]byte(r.FormValue("media")), &edited); err != nil {

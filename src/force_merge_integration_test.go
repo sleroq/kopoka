@@ -58,7 +58,7 @@ func TestInlineForceMerge(t *testing.T) {
 				t.Error(err)
 			}
 			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1,"photo":[{"file_id":"merged-file"}]}}`))
-		case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/editMessageMedia"):
+		case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/editMessageMedia"), strings.HasSuffix(r.URL.Path, "/editMessageReplyMarkup"):
 			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)

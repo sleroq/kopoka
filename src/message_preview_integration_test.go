@@ -112,7 +112,7 @@ func (f *messagePreviewFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": messages})
-	case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/deleteMessages"):
+	case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/deleteMessages"), strings.HasSuffix(r.URL.Path, "/editMessageReplyMarkup"):
 		_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 	case strings.HasSuffix(r.URL.Path, "/editMessageMedia"), strings.HasSuffix(r.URL.Path, "/editMessageText"):
 		_ = r.ParseForm()

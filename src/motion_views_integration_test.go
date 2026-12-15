@@ -188,7 +188,7 @@ func motionViewHandler(t *testing.T, kind string, server **httptest.Server, file
 			_, _ = fmt.Fprintf(w, response, typ)
 		case strings.HasSuffix(r.URL.Path, "/sendPhoto"):
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":1,"photo":[{"file_id":"preview","width":32,"height":32}]}}`)
-		case strings.HasSuffix(r.URL.Path, "/deleteMessage"):
+		case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/editMessageReplyMarkup"):
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 		case strings.HasSuffix(r.URL.Path, "/editMessageMedia"):
 			var media struct {

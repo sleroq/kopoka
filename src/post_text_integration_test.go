@@ -261,7 +261,7 @@ func (s *postTextServer) telegram(w http.ResponseWriter, r *http.Request) {
 				}
 			}`, id)
 		}
-	case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/deleteMessages"):
+	case strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/deleteMessages"), strings.HasSuffix(r.URL.Path, "/editMessageReplyMarkup"):
 		_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 	case strings.HasSuffix(r.URL.Path, "/editMessageText"), strings.HasSuffix(r.URL.Path, "/editMessageMedia"):
 		s.edits = append(s.edits, r.Form)

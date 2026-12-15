@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/everpcpc/pixiv"
@@ -1012,12 +1014,18 @@ func editInlineArtwork(ctx context.Context, bot *tgbotapi.BotAPI, app *pixiv.App
 	}
 
 	uploading := inlineMediaProgress(bot, chosen.InlineMessageID, "Uploading")
+	if len(photos) == 1 && isMovingMediaKind(mediaBase(photos[0]).Type) {
+		inlineUploadStep(bot, chosen.InlineMessageID, 0, 1)
+	}
 	cacheCtx, upload := startInlineSpan(ctx, "inline.upload_artwork", attribute.Int("media.count", len(photos)))
 	err = cacheInlineArtworkMedia(telegramWithContext(bot, cacheCtx), cacheChat, photos, &a, uploading, retry)
 	inlineSpanError(upload, err)
 	upload.End()
 	if err != nil {
 		return err
+	}
+	if len(photos) == 1 && isMovingMediaKind(mediaBase(photos[0]).Type) {
+		inlineUploadStep(bot, chosen.InlineMessageID, 1, 1)
 	}
 
 	first := mediaBase(photos[0])
@@ -1056,12 +1064,21 @@ func editInlineArtwork(ctx context.Context, bot *tgbotapi.BotAPI, app *pixiv.App
 }
 
 func inlineMediaProgress(bot *tgbotapi.BotAPI, messageID, phase string) func(done, total int) {
-	var last time.Time
+	var (
+		mu   sync.Mutex
+		last time.Time
+	)
 	return func(done, total int) {
-		if total <= 5 || done != 0 && done != total && time.Since(last) < time.Second {
+		if total < 2 || messageID == "" {
+			return
+		}
+		mu.Lock()
+		if done != 0 && done != total && time.Since(last) < time.Second {
+			mu.Unlock()
 			return
 		}
 		last = time.Now()
+		mu.Unlock()
 		filled := done * 8 / total
 		label := fmt.Sprintf("%s %s%s %d/%d", phase, strings.Repeat("█", filled), strings.Repeat("░", 8-filled), done, total)
 		if err := editInlineButton(bot, messageID, label); err != nil {
@@ -1070,8 +1087,25 @@ func inlineMediaProgress(bot *tgbotapi.BotAPI, messageID, phase string) func(don
 	}
 }
 
+func inlineUploadStep(bot *tgbotapi.BotAPI, messageID string, done, total int) {
+	if messageID == "" || total <= 0 {
+		return
+	}
+	filled := done * 8 / total
+	label := fmt.Sprintf("Uploading %s%s %d/%d", strings.Repeat("█", filled), strings.Repeat("░", 8-filled), done, total)
+	if err := editInlineButton(bot, messageID, label); err != nil {
+		log.Printf("updating inline media progress: %v", err)
+	}
+}
+
+func isMovingMediaKind(kind string) bool {
+	return kind == "video" || kind == "animation" || kind == "gif"
+}
+
 func cacheInlineArtworkMedia(bot *tgbotapi.BotAPI, chat string, media []any, a *artwork, progress func(done, total int), retry *inlineRetry) error {
-	progress(0, len(media))
+	if progress != nil {
+		progress(0, len(media))
+	}
 	for start := 0; start < len(media); {
 		end := start + 1
 		if mediaBase(media[start]).Type == "photo" {
@@ -1096,7 +1130,9 @@ func cacheInlineArtworkMedia(bot *tgbotapi.BotAPI, chat string, media []any, a *
 				a.Types = append(a.Types, "photo")
 			}
 		}
-		progress(end, len(media))
+		if progress != nil {
+			progress(end, len(media))
+		}
 		start = end
 	}
 	return nil
@@ -1107,9 +1143,21 @@ func cacheInlinePhotoAlbum(bot *tgbotapi.BotAPI, chat string, photos []any, retr
 	if err != nil {
 		return nil, err
 	}
-	group := tgbotapi.NewMediaGroup(chatID, photos)
-	group.ChannelUsername = channel
-	messages, err := retryInlineTelegram(retry, func() ([]tgbotapi.Message, error) { return bot.SendMediaGroup(group) })
+	send := func(items []any) ([]tgbotapi.Message, error) {
+		group := tgbotapi.NewMediaGroup(chatID, items)
+		group.ChannelUsername = channel
+		return retryInlineTelegram(retry, func() ([]tgbotapi.Message, error) { return bot.SendMediaGroup(group) })
+	}
+	messages, err := send(photos)
+	if telegramURLFailure(err) {
+		uploaded, retryErr := downloadInlineAlbumURLs(photos, retry)
+		if retryErr == nil && uploaded != nil {
+			log.Printf("Warning: Telegram rejected inline album URLs; retrying with uploads: %v", err)
+			messages, err = send(uploaded)
+		} else if retryErr != nil {
+			return nil, fmt.Errorf("uploading inline photo album: %w", retryErr)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("uploading inline photo album: %w", err)
 	}
@@ -1131,6 +1179,40 @@ func cacheInlinePhotoAlbum(bot *tgbotapi.BotAPI, chat string, photos []any, retr
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+func downloadInlineAlbumURLs(photos []any, retry *inlineRetry) ([]any, error) {
+	var indices []int
+	for i, item := range photos {
+		if photo, ok := item.(tgbotapi.InputMediaPhoto); ok {
+			if _, isURL := photo.Media.(tgbotapi.FileURL); isURL {
+				indices = append(indices, i)
+			}
+		}
+	}
+	if len(indices) == 0 {
+		return nil, nil
+	}
+	client := &http.Client{Timeout: 30 * time.Second}
+	updated := append([]any(nil), photos...)
+	download := func(j int) error {
+		i := indices[j]
+		photo := updated[i].(tgbotapi.InputMediaPhoto)
+		address := photo.Media.(tgbotapi.FileURL)
+		file, err := retryInline(retry, func() (tgbotapi.FileBytes, error) {
+			return downloadPhotoForUpload(client, address)
+		})
+		if err != nil {
+			return err
+		}
+		photo.Media = file
+		updated[i] = photo
+		return nil
+	}
+	if err := downloadGallery(len(indices), download, nil); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 func inlineCacheTarget(chat string) (int64, string, error) {
@@ -1173,14 +1255,28 @@ func cacheInlineMediaWithVideoRetry(bot *tgbotapi.BotAPI, chat string, item any,
 		return bot.Send(config)
 	}
 	message, err := retryInlineTelegram(retry, send)
-	if address, ok := base.Media.(tgbotapi.FileURL); retryVideo && ok && base.Type == "video" && telegramURLFailure(err) {
-		file, downloadErr := retryInline(retry, func() (tgbotapi.FilePath, error) { return downloadVideo(string(address)) })
-		if downloadErr != nil {
-			return "", "", fmt.Errorf("uploading inline media: %w", downloadErr)
+	if address, ok := base.Media.(tgbotapi.FileURL); ok && telegramURLFailure(err) {
+		switch {
+		case retryVideo && base.Type == "video":
+			file, downloadErr := retryInline(retry, func() (tgbotapi.FilePath, error) { return downloadVideo(string(address)) })
+			if downloadErr != nil {
+				return "", "", fmt.Errorf("uploading inline media: %w", downloadErr)
+			}
+			defer func() { _ = os.Remove(string(file)) }()
+			base.Media = file
+			message, err = retryInlineTelegram(retry, send)
+		case base.Type == "photo":
+			log.Printf("Warning: Telegram rejected inline photo URL; retrying with upload: %v", err)
+			client := &http.Client{Timeout: 30 * time.Second}
+			file, downloadErr := retryInline(retry, func() (tgbotapi.FileBytes, error) {
+				return downloadPhotoForUpload(client, address)
+			})
+			if downloadErr != nil {
+				return "", "", fmt.Errorf("uploading inline media: %w", downloadErr)
+			}
+			base.Media = file
+			message, err = retryInlineTelegram(retry, send)
 		}
-		defer func() { _ = os.Remove(string(file)) }()
-		base.Media = file
-		message, err = retryInlineTelegram(retry, send)
 	}
 	if err != nil {
 		return "", "", fmt.Errorf("uploading inline media: %w", err)

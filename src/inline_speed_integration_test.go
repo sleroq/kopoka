@@ -393,3 +393,149 @@ func TestInlineFallbackReturnsAllClickableOptions(t *testing.T) {
 		t.Fatalf("explicit fallback results = %#v, want single artwork", explicitResults)
 	}
 }
+
+type photoURLFallbackMock struct {
+	server           *httptest.Server
+	mu               sync.Mutex
+	urlRejects       int
+	multipartUploads int
+	albumRejects     int
+	albumMultipart   int
+	progress         []string
+}
+
+func newPhotoURLFallbackMock(t *testing.T) *photoURLFallbackMock {
+	t.Helper()
+	imgBytes := thumbnailFixture(t, 200, 150)
+	m := &photoURLFallbackMock{}
+
+	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"bot"}}`)
+		case r.URL.Path == "/user/status/800":
+			photos := []map[string]any{
+				{"type": "photo", "url": m.server.URL + "/p1.jpg"},
+				{"type": "photo", "url": m.server.URL + "/p2.jpg"},
+				{"type": "photo", "url": m.server.URL + "/p3.jpg"},
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "tweet": map[string]any{
+				"id": "800", "text": "Gallery",
+				"author": map[string]string{"name": "Artist", "screen_name": "user"},
+				"media":  map[string]any{"all": photos, "photos": photos},
+			}})
+		case strings.HasPrefix(r.URL.Path, "/p") && strings.HasSuffix(r.URL.Path, ".jpg"):
+			_, _ = w.Write(imgBytes)
+		case strings.HasSuffix(r.URL.Path, "/sendPhoto"):
+			m.handleSendPhoto(w, r)
+		case strings.HasSuffix(r.URL.Path, "/sendMediaGroup"):
+			m.handleSendMediaGroup(w, r)
+		case strings.HasSuffix(r.URL.Path, "/editMessageReplyMarkup"):
+			_ = r.ParseForm()
+			var markup struct {
+				Keyboard [][]struct{ Text string } `json:"inline_keyboard"`
+			}
+			if err := json.Unmarshal([]byte(r.FormValue("reply_markup")), &markup); err == nil && len(markup.Keyboard) == 1 && len(markup.Keyboard[0]) == 1 {
+				m.mu.Lock()
+				m.progress = append(m.progress, markup.Keyboard[0][0].Text)
+				m.mu.Unlock()
+			}
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"), strings.HasSuffix(r.URL.Path, "/deleteMessage"), strings.HasSuffix(r.URL.Path, "/deleteMessages"):
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func (m *photoURLFallbackMock) handleSendPhoto(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		m.mu.Lock()
+		m.multipartUploads++
+		id := m.multipartUploads + 100
+		m.mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"photo":[{"file_id":"up-%d"}]}}`, id, id)
+		return
+	}
+	_ = r.ParseForm()
+	if strings.HasSuffix(r.FormValue("photo"), "/p2.jpg") {
+		m.mu.Lock()
+		m.urlRejects++
+		m.mu.Unlock()
+		_, _ = fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: failed to get HTTP URL content"}`)
+		return
+	}
+	_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":10,"photo":[{"file_id":"url-ok"}]}}`)
+}
+
+func (m *photoURLFallbackMock) handleSendMediaGroup(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		m.mu.Lock()
+		m.albumMultipart++
+		m.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"result": []map[string]any{
+				{"message_id": 21, "photo": []map[string]string{{"file_id": "a1"}}},
+				{"message_id": 22, "photo": []map[string]string{{"file_id": "a2"}}},
+			},
+		})
+		return
+	}
+	m.mu.Lock()
+	m.albumRejects++
+	m.mu.Unlock()
+	_, _ = fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: failed to get HTTP URL content"}`)
+}
+
+func TestInlinePhotoURLFallbackAndProgress(t *testing.T) {
+	mock := newPhotoURLFallbackMock(t)
+	target, _ := url.Parse(mock.server.URL)
+	original := http.DefaultTransport
+	http.DefaultTransport = redirectTransport{target, original}
+	defer func() { http.DefaultTransport = original }()
+
+	db := testArtworkDB(t)
+	bot, err := tgbotapi.NewBotAPIWithAPIEndpoint("token", mock.server.URL+"/bot%s/%s")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chosen := &tgbotapi.ChosenInlineResult{
+		From: &tgbotapi.User{ID: 1}, ResultID: inlinePostTextID,
+		InlineMessageID: "inline-800", Query: "https://x.com/user/status/800",
+	}
+	link := inlineLink("https://x.com/user/status/800")
+	if err := editInlinePostText(context.Background(), bot, db, chosen, "@cache", link, nil); err != nil {
+		t.Fatalf("post text with rejected photo URL failed: %v", err)
+	}
+	mock.mu.Lock()
+	urlRejects, multipartUploads := mock.urlRejects, mock.multipartUploads
+	gotProgress := append([]string(nil), mock.progress...)
+	mock.mu.Unlock()
+	if urlRejects != 1 || multipartUploads != 1 {
+		t.Fatalf("photo URL fallback: rejects=%d multipart=%d, want 1 and 1", urlRejects, multipartUploads)
+	}
+	if len(gotProgress) < 2 || gotProgress[0] != "Uploading ░░░░░░░░ 0/3" || gotProgress[len(gotProgress)-1] != "Uploading ████████ 3/3" {
+		t.Fatalf("post text upload progress = %v, want start 0/3 and end 3/3", gotProgress)
+	}
+
+	album := []any{
+		tgbotapi.NewInputMediaPhoto(tgbotapi.FileURL(mock.server.URL + "/p1.jpg")),
+		tgbotapi.NewInputMediaPhoto(tgbotapi.FileURL(mock.server.URL + "/p2.jpg")),
+	}
+	ids, err := cacheInlinePhotoAlbum(bot, "@cache", album, nil)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("album URL fallback failed: ids=%v err=%v", ids, err)
+	}
+	mock.mu.Lock()
+	albumRejects, albumMultipart := mock.albumRejects, mock.albumMultipart
+	mock.mu.Unlock()
+	if albumRejects != 1 || albumMultipart != 1 {
+		t.Fatalf("album fallback: rejects=%d multipart=%d, want 1 and 1", albumRejects, albumMultipart)
+	}
+}

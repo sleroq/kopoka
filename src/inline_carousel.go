@@ -96,14 +96,24 @@ func collectCarouselPhotos(ctx context.Context, app *pixiv.AppPixivAPI, links []
 	var photos []any
 	var captions, authors []string
 	seen := make(map[string]bool)
-	for _, link := range links {
+	if len(links) > 1 {
+		downloading(0, len(links))
+	}
+	for i, link := range links {
 		post := artwork{}
+		var itemProgress func(done, total int)
+		if len(links) == 1 {
+			itemProgress = downloading
+		}
 		items, err := retryInline(retry, func() ([]any, error) {
 			address := *link
-			return fetchArtPhotos(ctx, app, &address, &post, "", downloading)
+			return fetchArtPhotos(ctx, app, &address, &post, "", itemProgress)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", link, err)
+		}
+		if len(links) > 1 {
+			downloading(i+1, len(links))
 		}
 		count := len(photos)
 		for _, item := range items {

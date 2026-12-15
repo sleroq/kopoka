@@ -263,12 +263,16 @@ func fetchArtPhotosCached(ctx context.Context, app *pixiv.AppPixivAPI, link *url
 	}
 	_, merging := startInlineSpan(ctx, "artwork.merge_panels", attribute.String("artwork.merge_mode", merge))
 	defer merging.End()
+	var mergeProgress func(done, total int)
+	if link.Host != "www.pixiv.net" && link.Host != "pixiv.net" {
+		mergeProgress = progress
+	}
 	if merge != "" {
-		merged, err := forceMergePanels(photos, merge == "bars")
+		merged, err := forceMergePanelsWithProgress(photos, merge == "bars", mergeProgress)
 		inlineSpanError(merging, err)
 		return merged, err
 	}
-	return mergeArtPhotos(photos), nil
+	return mergeArtPhotosWithProgress(photos, mergeProgress), nil
 }
 
 func processLink(bot *tgbotapi.BotAPI, app *pixiv.AppPixivAPI, db *sql.DB, message *tgbotapi.Message, link *url.URL, previews *thumbnails) error {

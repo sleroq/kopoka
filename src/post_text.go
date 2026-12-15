@@ -114,7 +114,7 @@ func inputPostMedia(item xMedia) any {
 	return tgbotapi.NewInputMediaPhoto(tgbotapi.FileURL(item.URL))
 }
 
-func cachePostMedia(bot *tgbotapi.BotAPI, cacheChat string, media []xMedia, r *inlineRetry) ([]cachedPostMedia, error) {
+func cachePostMedia(bot *tgbotapi.BotAPI, cacheChat string, media []xMedia, progress func(done, total int), r *inlineRetry) ([]cachedPostMedia, error) {
 	if len(media) == 0 {
 		return nil, nil
 	}
@@ -137,7 +137,7 @@ func cachePostMedia(bot *tgbotapi.BotAPI, cacheChat string, media []xMedia, r *i
 		cached[i] = cachedPostMedia{kind: mediaBase(input).Type, id: id}
 		return nil
 	}
-	if err := downloadGallery(len(media), upload, nil); err != nil {
+	if err := downloadGallery(len(media), upload, progress); err != nil {
 		return nil, err
 	}
 	return cached, nil
@@ -450,12 +450,19 @@ func editInlinePostTextCached(ctx context.Context, bot *tgbotapi.BotAPI, db *sql
 	if len(attachments) > 50 {
 		return fmt.Errorf("post exceeds Telegram's 50 attachment limit")
 	}
+	uploading := inlineMediaProgress(bot, chosen.InlineMessageID, "Uploading")
+	if len(attachments) == 1 && isMovingMediaKind(attachments[0].Type) {
+		inlineUploadStep(bot, chosen.InlineMessageID, 0, 1)
+	}
 	_, upload := startInlineSpan(ctx, "post_text.cache_upload")
-	cached, err := cachePostMedia(bot, cacheChat, attachments, r)
+	cached, err := cachePostMedia(bot, cacheChat, attachments, uploading, r)
 	inlineSpanError(upload, err)
 	upload.End()
 	if err != nil {
 		return err
+	}
+	if len(attachments) == 1 && isMovingMediaKind(attachments[0].Type) {
+		inlineUploadStep(bot, chosen.InlineMessageID, 1, 1)
 	}
 	byPost := make(map[*fxRichPost][]cachedPostMedia)
 	offset := 0

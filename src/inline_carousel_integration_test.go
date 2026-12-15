@@ -77,7 +77,7 @@ func carouselTestServer(t *testing.T) (*httptest.Server, *carouselTestResult) {
 				messages = append(messages, map[string]any{"message_id": i + 1, "photo": photo})
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": messages})
-		case strings.HasSuffix(r.URL.Path, "/deleteMessages"):
+		case strings.HasSuffix(r.URL.Path, "/deleteMessages"), strings.HasSuffix(r.URL.Path, "/editMessageReplyMarkup"):
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
 		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
 			_ = r.ParseForm()
