@@ -37,7 +37,7 @@
           pname = "kopoka";
           version = "0.1.0";
           src = ./.;
-          vendorHash = "sha256-V3iB4yrRB0CoJdT1YwhaMfRl4Fdd4jh1yWuxvYSDBcY=";
+          vendorHash = "sha256-/Eh3j689Bq3GYQtpYq0sftBvcnHLvvfvkrh5vCaR6z0=";
           subPackages = [ "src" ];
           ldflags = [
             "-s"
